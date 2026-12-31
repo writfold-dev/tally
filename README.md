@@ -1,101 +1,99 @@
-> **Tally is a model-free, network-free, Git-native epistemic ledger and capability gatekeeper that binds project decisions, negative findings, and mechanical verification receipts to content-addressed slices of a repository — projecting bounded, anti-rot context into *any* coding agent (`agy`, `claude`, `pi`, standalone harness) and refusing promotion (`seal`/`verify`) whenever a claim's or gate's witnessed bytes have drifted.**
+> **Tally is a model-free, network-free, Git-native epistemic ledger and boundary gatekeeper built on five universal mathematical primitives — binding open-schema judgments, negative refutations, and mechanical verification receipts to content-addressed witness pins across repositories, projecting budget-monotone anti-rot context into *any* coding agent (`agy`, `claude`, `pi`, standalone harness), and enforcing fail-closed boundary admission across mutation, commit sealing, and egress.**
 
 # tally
 
 A medieval **split tally stick** was notched with records and split lengthwise into **stock** and **foil** so neither party could alter a claim without failing to match the other half.
 
-**`tally`** applies that exact physical law to software engineering with stochastic coding agents: every durable claim (decision, negative finding, or mechanical verification receipt) is **notched to content-addressed witness pins in Git** ($\mathcal{W}$). When the witnessed bytes move, change, or vanish, the two halves no longer match—and `tally` refuses to treat stale claims or receipts as settled truth.
+**`tally`** applies that exact physical law to software engineering with stochastic coding agents: every durable judgment and verification receipt is **notched to content-addressed witness pins** ($\Pi$) in the verifiable world ($\mathcal{W}$). When witnessed code slices, directory trees, cited upstream premises, or coupled external snapshots move, change, or expire, the halves no longer match—and `tally` withdraws settled standing automatically.
 
 ---
 
 ## Why `tally` Exists
 
-Modern coding-agent workflows fail in predictable physical ways:
+Stochastic coding-agent workflows fail in predictable physical ways:
 
-- **Silent epistemic rot:** Markdown ADRs and `MEMORY.md` files stay syntactically valid after the code they describe is rewritten beneath them.
-- **Epistemic laundering:** Session 1 writes a model hypothesis; Session 2 reads it and cites it as settled fact.
-- **Lost negative knowledge:** Cold sessions repeatedly retry dead ends because *"tried X, failed because Y"* was buried in ephemeral chat scrollback.
-- **Advisory-only guardrails:** Prompt rules and tool-name hooks are bypassed by `python3 -c` or `git commit --no-verify`, while welding guardrails into a single custom chat TUI locks memory out of every other agent.
-- **Lock contention & context bloat:** Multi-agent worktrees stall on SQLite write locks, and unbounded handover dumps crowd out active obligations when context compacts.
+- **Silent structural, coupled & transitive rot:** Markdown notes and ADRs remain syntactically valid after cited code slices, coupled external contracts, or upstream premises change beneath them.
+- **Epistemic laundering & compaction drift:** Session 1 emits an unverified hypothesis (or compacts an ephemeral chat trace); Session 2 reads it as settled ground truth, or claims to have inspected files never witnessed in its trace.
+- **Lost negative knowledge:** Cold sessions repeatedly retry refuted dead ends (*"tried X, failed because Y"*) buried in old scrollback.
+- **Advisory-only guardrails & vacuous checks:** Prompt rules and tool-name hooks are bypassed by out-of-band shell writes (`python3 -c`) or `git commit --no-verify`, vacuous gate scripts exit `0` without testing anything, and broken `Audit` rules claim "clean 30-day soak" after matching zero events.
+- **Lock contention, keyless run chaos & Git bloat:** Multi-agent worktrees stall on SQLite write locks, lose track of runs without subject keys, or bloat Git history with megabytes of raw test logs and hook telemetry.
 
 `tally` fills the **one empty physical slot** alongside `git`, `collet` (`seam`, `stride`, `reel`, `gauge`), `strop`, `gripsack`, `tauten`, `duckdb`, and commodity coding agents (`agy`, `claude`, `pi`, standalone harnesses):
 
-- **100% model-free & network-free** (`effects` contains zero `"net"` authority anywhere in the workspace).
-- **One unifying mathematical primitive:** a provenance-graded statement bound to a content-addressed witness projection of $\mathcal{W}$, evaluated in Accounted Kleene-3 logic.
-- **Harness-agnostic:** enforces OS containment (`tally box -- <cmd>`) and host commit sealing (`tally seal` / `tally verify`) across *any* coding agent or human shell.
+- **100% model-free, network-free & domain-agnostic:** Zero `"net"` authority anywhere in `tauten.v2.toml`, and **zero hardcoded domain nouns** in Rust—every project's vocabulary of kinds and typed link relations lives as user data in `.tally/schema.toml`.
+- **Harness-agnostic enforcement:** Combines fast `< 15 ms` read-only overlay hooks + 4-state XDG `O_APPEND` sensor telemetry with OS kernel containment (`tally box -- <cmd>`) and host promotion/egress verification (`tally seal`, `tally verify`).
 
 ---
 
-## The Closed 4-Sort Epistemic Ledger
+## Five Universal Mathematical Primitives
 
-Every record in `.tally/` is a conflict-free, path-determined file forming a **commutative join-semilattice under `git merge`**:
-
-| Sort | Location | Role |
+| # | Primitive | Mathematical Object & Key Guarantee |
 | :--- | :--- | :--- |
-| **`Decision`** | `.tally/decisions/<id>.md` | Architectural/design choice (`Proposed \| Accepted \| Superseded(by)`) bound to content-addressed witness pins (`CodePin \| TreePin \| RecordPin \| BlobPin`). |
-| **`Finding`** | `.tally/findings/<id>.md` | Epistemic knowledge (`Invariant \| RootCause \| Negative`) graded on the strict semilattice `Reported < Attested < Verified`—explicitly preserving negative knowledge (*"tried X, failed because Y"*). |
-| **`Gate`** | `.tally/gates/<id>.toml` | Scope-pinned mechanical verifier with declared `scope` globs, `inputs`, native planted negative `controls` (`controls_refused`), and accepted grades. |
-| **`Run`** | `.tally/runs/<yyyy-mm>/<run_id>/` | Append-only event set (`Open \| Checkpoint \| Receipt \| Seal \| Close`) whose state, active obligations, and gate standing are 100% derived pure folds—never mutable cursors. |
+| **1** | **Closed Pin Algebra ($\Pi$)** | `SlicePin \| TreePin \| RecordPin \| BlobPin \| ProductPin` evaluated via a 2D `(Structural × Temporal) -> FreshnessVerdict -> Tri` homomorphism (`eval(ProductPin(π1, π2)) = eval(π1) ∧_K eval(π2)`, $O(1)$ SHA-verified `ConfirmedNotModified` renewal, offline `GIT_NO_LAZY_FETCH=1` promisor safety, cycle-safe transitive citation-DAG closure). |
+| **2** | **Universal Judgment DAG ($\mathcal{K}$)** | One Ring-0 object `Judgment = (id, kind_tag, polarity, subjects, μ, lifecycle, Π, deps, δ_def, A, v0)` over **4 discrete non-promotable modalities** (`Reported \| Witnessed \| Mechanical \| HumanAttested`) and `Lifecycle` (`Draft \| Active \| Superseded(Id) \| Retired`), governed by open user-defined `.tally/schema.toml` kinds and inline `⟦cite …⟧` / typed `links`. |
+| **3** | **Unified Boundary Admission ($\mathsf{Admit}$) & 4-State Sensors** | One `Obligation` schema `(id, boundary ∈ {Mutate, Seal, Egress}, scope, accept ⊆ Modality, verifier, mode ∈ {Enforce, Audit})` (`accept = ∅` = unconditional prohibition $\bot$). Enforces trace-backed `cited_was_witnessed_in_trace` (incl. `SubagentStop` merge), live-window `Cut(k)` (`cut_never_turns_durable`), `PostToolUse` `UnconditionedWrite` dirty-tree tainting, `stratified_no_deadlock`, and non-Git XDG `O_APPEND` 4-state telemetry (`Unmatched \| MatchedAllow \| MatchedDeny{enforced} \| EvalError`) with non-vacuous `Audit -> Enforce` soak promotion. |
+| **4** | **Subject-Keyed Run Semilattice ($\mathcal{R}$) & Two-Level Reuse** | Conflict-free append-only `RunEvent` files bounded by `#[tauten::refined(byte_len <= 16384)]` (raw logs spill by SHA-256 to `$XDG_STATE_HOME/tally/spool/`), mandatory `subjects: NonEmptySet<SubjectKey>`, `AttachSession`, `argv`-pinned receipts with negative controls, total lifecycle `Open < Active < {Sealed, Closed, Abandoned(reason)}` (`Dormant` idle projection; `Abandoned` never blocked by owed obligations), and automatic two-level reuse (`SubjectKey` + `(gate_id, def_digest, pin_sha)`). |
+| **5** | **Lock-Free Overlay ($I(\text{HEAD}) \oplus \Delta_{\text{dirty}}$), Projector ($\pi_W$) & Provenance** | `SQLITE_OPEN_READONLY` FTS5/trigram snapshot + in-memory dirty delta (`< 15 ms`, zero write locks), budget-monotone packet projector (`used_bytes <= budget_bytes`, `complete == (omitted_required == 0)`), OS `tally box` (`bwrap` RO-`.git`/RO-`.tally`), atomic `tally seal` + harness-free `tally verify`, and rebase-surviving `tally why path:line`. |
 
 ---
 
-## Composing With Collet $\mathcal{B}_2$, Strop, DuckDB & Any Agent ($k \le 3$)
+## The 14 Orthogonal Commands & Collet $\mathcal{B}_2$ Composition ($k \le 3$)
 
-Every `tally` read verb with `--jsonl` emits **one `#[tauten::persisted]` JSON record per line** (`Stream<Rec<s>>`, zero outer array envelope), and source-bearing verbs emit `collet.loc.v1` (`--locs`) directly:
+`tally` exposes **14 orthogonal command groups** (`init`, `record`, `find`, `ingest`, `stale`, `impact`, `run`, `witness`, `gate`, `packet`, `box`, `seal`/`verify`, `why`, `hook`/`gc`/`doctor`), each proven necessary by the `33/33` (`T01–T33`) executable irredundancy gate in `tests/basis.rs`. Every `--jsonl` verb emits `Stream<Rec<s>>` (one `#[tauten::persisted]` JSON object per line, zero outer array envelopes), and source-bearing verbs emit `collet.loc.v1` (`--locs`):
 
 ```sh
-# 1. Inspect stale decisions/findings in Collet seam & jump straight into strop (k = 2, C1+C2)
+# 1. Inspect structural, coupled ProductPin, or transitive staleness in seam & jump into strop (k = 2)
 tally stale --locs | seam --locate=nul | __collet_edit_loc
 
-# 2. Fuzzy-pick an open run across worktrees and emit its bounded handover packet (k = 3, zero jq)
-tally run list --open --jsonl \
-  | stride pick --jsonl --show id,goal,owed_gates \
+# 2. Capture terminal failure output from Collet reel as a BlobPin and record negative knowledge (k = 3)
+reel out -1 \
+  | tally ingest --uri reel://last --jsonl \
+  | tally record --kind invariant --negative --stdin-pin --title "lock-on-read stalls 16 parallel agents"
+
+# 3. Fuzzy-pick an active/dormant subject-keyed run and project its bounded handover packet (k = 3, zero jq)
+tally run list --active --jsonl \
+  | stride pick --jsonl --show id,subjects,owed_gates \
   | tally packet --stdin-jsonl --budget 8192
 
-# 3. Trace why src/kernel.rs:142 exists across rebases -> inspect linked decision & receipts (k = 2)
-tally why src/kernel.rs:142 --jsonl | seam
+# 4. Run recursive SQL over open-schema judgments & typed links via DuckDB (k = 2, zero custom query DSL)
+tally find --jsonl \
+  | duckdb -c "SELECT kind, modality, count(*) FROM read_json_auto('/dev/stdin') GROUP BY 1, 2"
 
-# 4. Run arbitrary relational, counting, or recursive SQL over project memory via DuckDB (k = 2)
-tally list --jsonl | duckdb -c "SELECT kind, grade, count(*) FROM read_json_auto('/dev/stdin') GROUP BY 1, 2"
-
-# 5. Run ANY coding agent in an OS RO-.git / RO-.tally sandbox, then atomically seal on the host (k = 2)
-tally box -- claude
-tally seal -m "feat: lock-free overlay reader" --cite decision/overlay-index
+# 5. Execute ANY coding agent inside OS RO-.git / RO-.tally containment, then atomically seal on the host (k = 2)
+tally box --allow-agent-net -- claude
+tally seal -m "feat: lock-free overlay reader" --cite record/architecture/overlay-index
 ```
 
 ---
 
-## Architecture & Budgets
+## 5-Ring Architecture & Non-Overlapping Formal Verification Matrix
 
-`tally` is built as a strict **5-ring, zero-ratchet Tauten v2** Rust workspace (~18,000 prod Rust SLOC target):
+`tally` targets **`~19,500` prod Rust SLOC** (`~3,950` SLOC in Ring 0 `tally-kernel`), static Linux x86_64 `musl`, and **one authoritative formal verifier per failure class** (zero overlap, zero theater):
 
-| Ring | Crate | Effects (`tauten.v2.toml`) | Verification Boundary |
-| :--- | :--- | :--- | :--- |
-| **Ring 0** | `tally-kernel` | `[]` (`no_std`, 0 deps) | **5 pure calculi** (~3,500 SLOC) extracted via Charon/Aeneas and proved in Lean 4 + in-Lean `Tauten.Calibrate` (`< 2 min`) |
-| **Ring 1** | `tally-records` | `[]` | Closed 4-sort codecs, path-determined IDs, `#[tauten::persisted]` wire schemas, libFuzzer + surgical Kani |
-| **Ring 2** | `tally-engine` | `[]` | Port-parameterized drivers (lock-free overlay query, gate + control runner, `seal`, `verify`, `gc`), crash-exploring fakes |
-| **Ring 3** | `tally-host` | Narrow `tauten::cap` (zero `"net"`) | `gix` ODB/blame/diff, atomic temp+fsync+rename FS, `rusqlite` FTS5/trigram, `bwrap` + seccomp sandbox |
-| **Ring 4 / Edge** | `tally-cli` + `tally` | `[]` / thin `#[tauten::startup]` | ~14 orthogonal CLI commands, `Output` injection, thin `< 1,000 SLOC` `tally hook` bridges, static musl binary |
+| Verifier | Authoritative Failure Class Owned | Gate Contract |
+| :--- | :--- | :--- |
+| **1. Tauten v2.11 (`tauten.v2.toml`)** | Effect purity (`effects = []` on Rings 0–2, 4, `host_pure`, `tally-basis-tests`), **zero `"net"` workspace-wide**, inward DAG, `#[tauten::startup]`, `#[tauten::persisted]`, `#[tauten::must_finish]`, `#[tauten::refined(byte_len <= 16384)]`, `[structure]` ceilings | Zero ratchets, zero baselines, live `tests/tauten-planted/` meta-test |
+| **2. Lean 4 (`proofs/` + `Tauten.Calibrate`)** | Unbounded deductive functional correctness of all **5 Ring-0 `tally-kernel` calculi** (`tri_account`, `witness`, `judgment`, `admission`, `packet_provenance`) over Charon/Aeneas-extracted shipped Rust | Zero `sorry`, axioms $\subseteq \{\text{propext}, \text{Classical.choice}, \text{Quot.sound}\}$, `failures = 0`, **`< 2 min`** |
+| **3. Alloy 6 (`models/relational/*.als`)** | Bounded relational counterexample search over open-schema typed `links` DAGs, citation cycles (`Cycle -> Unknown`), `ProductPin` coupling, multi-run two-level reuse, and `SubagentStop` witness trace merging | All `check` assertions hold + every planted mutant assertion yields a counterexample |
+| **4. TLA+ / TLC (`models/protocols/*.tla`)** | Multi-process interleaving & power-loss crash consistency for `OverlayIndex.tla` (lock-free RO readers + atomic `rename` + `gc`) and `SealCommit.tla` (`PostToolUse` tainting + `flock`/parent-CAS `seal` + dual-clone merge) | Models pass + every `models/protocols/mutants/*.cfg` fails on its `\* expect:` invariant |
+| **5. Surgical `#[cfg(kani)]` + `libFuzzer` + Crash Fakes** | Bit-precise Ring 1–3 boundary parsers (`schema.toml`, Markdown + `⟦cite …⟧`, `<= 16 KiB` `RunEvent`, UTF-8 `SlicePin`, `-U0` diff hunks, JSONL codecs) & `MemFs` power-loss cut conformance | Zero panics/OOB + exhaustive `MemFs::explore_cuts` parity with `RealFs` |
+| **6. `tests/basis.rs` (`docs/basis/*.toml`)** | Typed-morphism workflow completeness (`T01–T33` at $k \le 3$, Collet C1–C5) & Tier-1 irredundancy across all 14 commands | Pure (`effects = []`), `33/33` PASS, 100% deletion irredundancy |
 
 ---
 
-## Explicit Permanent Non-Goals
+## Explicit Permanent Exclusions (Anti-Over-Indexing Law)
 
-The following are **permanently out of scope** for `tally`—never add them, never wrap them, and never smuggle them in under new names:
-
-- **Interactive LLM chat TUIs, provider OAuth/SSE loops, or subagent orchestrators:** The interactive coding-agent harness lives as its own separate product under `writfold-dev` and composes with `tally` cleanly via `tally packet`, `tally box`, `tally seal`, and `--jsonl`/`--locs`.
-- **Network I/O or LLM API calls:** `tally` holds zero `"net"` authority anywhere in the workspace.
-- **Hand-maintained CMDB / Asset ontologies or custom query/Alloy DSLs (`.vocab`):** Ground-truth code architecture lives in the repository (`Cargo.toml`, `tauten.v2.toml`); ad-hoc relational/transitive queries belong in `duckdb`.
-- **Process-compliance ceremony layers:** No multi-step prose checklists, delivery-mode matrices, flow-enforcement DSLs, built-in Vale profiles, or agent-profile closures. Every automated obligation is a mechanical gate (`.tally/gates/<id>.toml`); every human judgment is an explicit signed attestation or waiver.
-- **Web crawlers or HTTP fetchers:** Permanently excluded.
+- **Zero org-specific flows or hardcoded domain nouns:** No `tally fact`, no `tally draft`, no `tally flow`, no `.tally/sources.toml` crawler scheduler, no `DenyCommandPattern` / `wait-loop` / `chat-shape` / `brief-check` heuristics, and zero hardcoded domain nouns in Rust types or `T01–T33`.
+- **Zero interactive chat TUIs, LLM APIs, or network I/O:** Interactive agent loops live in external products (`agy`, `claude`, `pi`, standalone `writfold-dev` harness) and compose via `tally packet`, `tally witness`, `tally box`, `tally seal`, `tally verify`, `tally hook`, and `--jsonl`/`--locs`.
+- **Zero CMDB ontologies or custom query DSLs:** Code structure lives in the repo (`Cargo.toml`, `tauten.v2.toml`); open-schema graph & analytical queries run in `duckdb` over `tally find --jsonl`.
 
 ---
 
 ## Documentation
 
-- [AGENTS.md](AGENTS.md) — Engineering laws, zero-ratchet Tauten rules, and the anti-feature-trap Iron Law.
-- [RFC Registry](docs/rfcs/README.md) — The 4 clean-slate accepted RFCs governing Tally 1.0.
-- [The Living Model](docs/model/README.md) — Substrates, adversaries, axioms (`M1–M3`, `W1–W7`), completeness basis (`T01–T24`), and 5-ring architecture.
+- [AGENTS.md](AGENTS.md) — Iron Laws, 5-ring budgets (`~19,500` SLOC), zero-domain-nouns law, and 6-verifier gate discipline.
+- [RFC Registry](docs/rfcs/README.md) — The 5 accepted clean-slate RFCs governing Tally 1.0.
+- [The Living Model](docs/model/README.md) — Physical substrates, 5 universal primitives, axioms (`M1–M3`, `W1–W8`), `T01–T33` completeness basis, and verification architecture.
 
 ## License
 

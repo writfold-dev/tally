@@ -1,50 +1,54 @@
-# Architecture & Verification Boundaries
+# Architecture (`~19,500` SLOC, 5 Rings, Zero Ratchets, Zero `"net"`)
 
-`tally` is a strict **5-ring, zero-ratchet Tauten v2** Rust workspace (~18,000 prod Rust SLOC target, static Linux x86_64 `musl` binary, zero `"net"` authority anywhere).
+`tally` is a strict **5-ring, zero-ratchet Tauten v2.11** Rust workspace (`~19,500` prod Rust SLOC target, static Linux x86_64 `musl` binary, **zero `"net"` authority** anywhere, and **zero hardcoded domain nouns**).
 
-## The 5 Rings (Inward Dependencies Only)
+---
+
+## 1. The 5 Rings & Quantitative SLOC Budgets
 
 ```text
-  [Edge: crates/tally]  ──►  #[tauten::startup] minting narrow tauten::cap slices (zero "net")
+  [Edge: crates/tally]          #[tauten::startup] minting narrow tauten::cap slices (zero "net"!)
+         │                      (~2,800 SLOC combined across Ring 4 + Edge; tally hook < 1,000 SLOC)
+         ▼
+  [Ring 4: tally-cli]           effects = []   | 14 orthogonal CLI command groups, Output injection, thin hooks
          │
          ▼
-  [Ring 4: tally-cli]   ──►  effects = []   | clap CLI (~14 commands), Output injection, thin hooks (<1k SLOC)
-         │
+  [Ring 3: tally-host]          narrow caps    | offline gix (GIT_NO_LAZY_FETCH=1), atomic FS, O_APPEND XDG
+         │  (~4,150 SLOC)       (host_pure=[]) | telemetry & SHA-256 spool, rusqlite RO/RW, bwrap+seccomp, flock seal
          ▼
-  [Ring 3: tally-host]  ──►  narrow caps    | gix ODB/blame/diff, atomic FS, rusqlite RO/RW, bwrap+seccomp
-         │                   (host_pure=[]) |
+  [Ring 2: tally-engine]        effects = []   | Narrow ports + crash fakes; I(HEAD)+dirty overlay, witness, gate,
+         │  (~5,400 SLOC)                      | two-level reuse, soak, packet projector, seal, verify, why, gc
          ▼
-  [Ring 2: tally-engine]──►  effects = []   | Port traits + crash-exploring fakes; overlay, gate, seal, verify, gc
-         │
+  [Ring 1: tally-records]       effects = []   | Open schema.toml compiler, universal Judgment + ⟦cite …⟧, Obligation,
+         │  (~3,200 SLOC)                      | <=16KiB refined RunEvent, #[tauten::persisted] JSONL & ColletLocV1
          ▼
-  [Ring 1: tally-records]──► effects = []   | Closed 4-sort codecs, path-determined IDs, #[tauten::persisted] JSONL/Loc
-         │
-         ▼
-  [Ring 0: tally-kernel]──►  effects = []   | no_std, 0 deps, ~3.5k SLOC, 5 calculi proved in Lean 4 (< 2 min)
+  [Ring 0: tally-kernel]        effects = []   | #![no_std], 0 deps, ~3,950 SLOC, 5 pure calculi proved in Lean 4 (< 2 min)
 ```
 
-## The 5 Ring-0 Calculi (`crates/tally-kernel`)
+---
 
-1. **`witness`:** Evaluates `CodePin | TreePin | RecordPin | BlobPin` $\to$ `Fresh | Moved | Changed | Gone | Unknown`.
-2. **`account` & `tri`:** Accounted Kleene-3 (`No | Unknown | Yes`) + Law U remainder accounting + negative-control refusal check.
-3. **`evidence`:** Grade semilattice (`Reported < Attested < Verified`), anti-laundering, commutative run-event fold, cross-worktree receipt reuse by `(gate_id, def_digest, tree_scope_sha)`.
-4. **`packet`:** Budget-monotone handover projector $\pi_W$ with strict required-tier dominance and `complete` / `omitted_required` accounting.
-5. **`provenance` & `authority`:** Rebase-surviving `why path:line` resolution (`Current | MovedByContent | MovedByHop | Unrecorded`) + `box` RO-mount and `seal` CAS/gate admission.
+## 2. The 5 Pure Ring-0 Calculi (`crates/tally-kernel`, `~3,950` SLOC)
 
-## Non-Overlapping Verification Boundaries
+1. **`tri_account` (`~400` SLOC):** Accounted-Universe Kleene-3 (`No | Unknown | Yes`), negative-control conjunction (`controls_refused == required`), `unknown_never_admits`, and 4-state sensor soak promotion (`unmatched_never_satisfies_soak`).
+2. **`witness` (`~750` SLOC):** Closed Pin Algebra $\Pi$ (`SlicePin | TreePin | RecordPin | BlobPin | ProductPin`), 2D `(Structural × Temporal) -> Tri` homomorphism, `ProductPin` $\wedge_K$ coupling, $O(1)$ SHA-verified `ConfirmedNotModified` renewal, and deterministic unique-span relocation.
+3. **`judgment` (`~950` SLOC):** Universal open-schema `Judgment` (`kind_tag: u32`, `Polarity`, `subjects`, 4 discrete non-promotable `Modality` channels, `Lifecycle`), cycle-safe transitive citation-DAG closure (`Cycle -> Unknown`), subject-keyed `Run` semilattice (`run_never_keyless`, `abandon_unconditional`, `Dormant` projection), and two-level `(SubjectKey)` + `(gate_id, def_digest, pin_sha)` receipt selection.
+4. **`admission` (`~900` SLOC):** Unified `Obligation` evaluation across `{Mutate, Seal, Egress}` (`accept = ∅` = $\bot$), `SubagentStop`-merged `cited_was_witnessed_in_trace`, live-window `Cut(k)` (`cut_never_turns_durable`), `PostToolUse` `UnconditionedWrite` dirty-tree tainting, `Stratum::RemediationAndRead` exemption (`stratified_no_deadlock`), and 4-state `SensorEvent` classification.
+5. **`packet_provenance` (`~950` SLOC):** Budget-monotone handover projector $\pi_W$ (`used_bytes <= budget_bytes`, strict required-tier dominance, `complete == (omitted_required == 0)`), rebase-surviving `resolve_why` (`Current | MovedByContent | MovedByHop | Unrecorded`), `box_plan` RO mount verification, and `admit_seal` CAS/taint/obligation promotion check.
 
-| Tool | Boundary Owned | Gate / Stop Rule |
+---
+
+## 3. Physical Storage Partitioning (Git vs Derived Local vs Non-Git XDG)
+
+| Plane | Path | Persistence & Concurrency Discipline |
 | :--- | :--- | :--- |
-| **Tauten v2.11 (`cargo tauten check`)** | Effect purity (`effects = []`), DAG edges, startup capabilities, persisted schema lock, linear handles, structure ceilings | **Zero ratchets, zero baselines**, proven live via `tests/tauten-planted/` |
-| **Lean 4 (`cargo tauten proofs`)** | Ring 0 `tally-kernel` extracted via Charon/Aeneas + in-Lean `Tauten.Calibrate` | Axioms $\subseteq$ `{propext, Classical.choice, Quot.sound}`; `failures=0`; **< 2 min** wall clock |
-| **`tests/basis.rs`** | Executable completeness (`T01–T24`, $k \le 3$, C1–C5) & Tier-1 irredundancy | Pure (`effects = []`); blocks redundant commands/sorts |
-| **`libFuzzer` + surgical `#[cfg(kani)]`** | Ring 1 frontmatter/JSON/diff-hunk parsers & Ring 2/3 path/glob canonicalizers | Bounded bit-precise safety |
-| **Crash-exploring fakes + OS conformance** | Ring 2/3 ports (`MemFs` vs `RealFs`, lock-free SQLite overlay, `bwrap`) | Exhaustive crash cuts + 16-thread zero-`SQLITE_BUSY` stress |
-| **Offline E2E** | Real `tally` binary + real `git` + real `bwrap` + Collet/DuckDB pipes | Sandbox `HOME`, deterministic fixtures |
+| **Authoritative Git Semilattice** | `.tally/{config.toml, schema.toml, records/, gates/, snapshots/, runs/}` | Conflict-free path-determined files; `RunEvent` bounded by `#[tauten::refined(byte_len <= 16384)]` |
+| **Derived Lock-Free Index & Scratch** | `.git/tally/{indexes/, worktrees/, scratch/, seal.lock}` | Immutable `index-<tree_sha>.sqlite` (`SQLITE_OPEN_READONLY`) + atomic `rename(2)` `CURRENT` pointer (`OverlayIndex.tla`) |
+| **Non-Git Spool & Sensor State** | `$XDG_STATE_HOME/tally/{spool/, telemetry/, traces/}` | SHA-256 raw log/snapshot blobs, atomic `O_APPEND` (`<= 4096` B) 4-state `HookEventRow` JSONL, and ephemeral session witness traces — **zero `git status` dirtiness** |
 
-## Permanent Exclusions
+---
 
-- Interactive LLM chat TUIs, provider OAuth/SSE loops, subagent orchestrators (separate `writfold-dev` harness product).
-- Any `"net"` authority or LLM API client inside `tally`.
-- Hand-maintained CMDB/asset ontologies, `.vocab` Alloy DSLs, Vim/VSCode ontology plugins.
-- Prose checklists, delivery modes, built-in Vale profiles, flow-enforcement DSLs, web crawlers.
+## 4. Permanent Exclusions (Anti-Over-Indexing Law)
+
+- **Zero org-specific commands or domain nouns:** No `tally fact`, `tally draft`, `tally flow`, `.tally/sources.toml` crawlers, `DenyCommandPattern`/`wait-loop`/`chat-shape`/`brief-check` heuristics, or hardcoded domain nouns in Rust types or `T01–T33`.
+- **Zero chat TUIs, LLM APIs, or `"net"` capabilities:** External coding agents (`agy`, `claude`, `pi`, standalone `writfold-dev` harness) integrate exclusively via `tally packet`, `tally witness`, `tally box`, `tally seal`, `tally verify`, `tally hook`, and `--jsonl`/`--locs`.
+- **Zero CMDB ontologies or custom query languages:** Open-schema analytical and recursive graph queries execute directly in `duckdb` over `tally find --jsonl`.

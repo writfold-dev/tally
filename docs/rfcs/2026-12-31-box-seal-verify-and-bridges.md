@@ -1,98 +1,95 @@
-# RFC: Non-Bypassable Two-Membrane Enforcement (`box`, `seal`, `verify`, `why`) & Thin Harness Bridges (`hook`, `doctor`)
+# RFC 4: Non-Bypassable Two-Membrane Enforcement (`box`, `seal`, `verify`, `why`) & Thin `< 1,000` SLOC Harness Bridges (`hook`, `doctor`)
 
 - **Status:** Accepted (Clean-Slate Foundation)
 - **Date:** 2026-12-31
-- **Master Contract:** [2026-12-31-model-and-completeness-basis.md](2026-12-31-model-and-completeness-basis.md)
-- **Axioms Enforced:** `W5`, `W7`, `M1`, `M2`
-- **Basis Tasks Closed:** `T03`, `T09`, `T16`, `T17`, `T18`, `T19`, `T22`
-- **Bridge Budget:** `< 1,000` prod Rust SLOC total for `tally hook`.
+- **Master Contract:** [RFC 1: Model & Completeness Basis](2026-12-31-model-and-completeness-basis.md)
+- **Verification Contract:** [RFC 5: Verification Boundaries & Formal Models](2026-12-31-verification-boundaries-and-formal-models.md)
+- **Axioms Enforced:** `M1`, `M2`, `W5`, `W7`, `W8`
+- **Basis Tasks Closed:** `T01`, `T19`, `T26–T32`
+- **Bridge Budget:** Strictly **`< 1,000` prod Rust SLOC** total for `tally hook`.
 
 ---
 
-## 1. Why Enforcement Lives at OS & Git Boundaries (Not Inside a Chat TUI)
+## 1. Why Enforcement Combines Unified `Admit` Sensors With Two Physical Membranes
 
-Prompt instructions and agent tool-name hooks are advisory: an agent can run `python3 -c`, `sh -c`, or `git commit --no-verify` to bypass tool filters, and welding enforcement into a custom chat TUI locks `tally` out of `agy`, `claude`, `pi`, and human shells.
+Prompt instructions and agent tool-name hooks alone are advisory: an agent can spawn `python3 -c` or `git commit --no-verify`. Welding guardrails into a custom chat TUI locks memory and safety out of `agy`, `claude`, `pi`, and human shells.
 
-`tally` therefore enforces **Axiom W5** via **two harness-agnostic, non-bypassable membranes**:
+`tally` therefore evaluates **one unified Ring-0 `admission::admit_effect` calculus** across `{Mutate, Seal, Egress}` while backing it with **two physical, harness-agnostic membranes**:
 
-1. **Membrane 1 — Execution Containment (`tally box -- <cmd>`):** Linux kernel namespaces (`bwrap`) + seccomp-BPF isolate any arbitrary command or coding agent (`claude`, `pi`, `agy`, test script).
-2. **Membrane 2 — Host Commit Promotion (`tally seal` & `tally verify`):** A host-side deterministic gatekeeper checks diff-owed gates, records hunk-level provenance, and advances the Git ref atomically—or verifies any commit range in clean CI.
-
----
-
-## 2. Membrane 1: `tally box -- <cmd>` (`T16`, `T17`, Axioms W5, W7)
-
-### 2.1 Candidate Worktree & Constant-Complement Baseline ($W_0$)
-- By default (`tally box -- <cmd>`), `tally` creates (or resumes) an isolated candidate worktree $W_{\text{cand}}$ branched from the repository's clean baseline $W_0$ under `.git/tally/worktrees/<run_id>/`, leaving the operator's primary working tree $W_0$ **bit-identically untouched** (Axiom W7).
-- `tally box --in-place -- <cmd>` is available only when the operator explicitly opts in on a clean tree.
-- Aborting (`tally run abort <id>` or deleting the candidate worktree) restores baseline $W_0$ with zero residue.
-
-### 2.2 OS Kernel Containment (Harvested Mechanism)
-*Harvest reference (read-only):* `writfold-runtime/src/contain/{sandbox.rs, gitdir.rs, seccomp.rs, sockets.rs}` demonstrates the exact Linux `bwrap` + gitdir-mount + seccomp-BPF pattern. `tally-host` implements a clean, zero-ratchet Ring-3 adapter driven by Ring 0's proved `authority::box_plan`:
-
-- **Namespaces:** Unshares mount, PID, IPC, UTS, and user namespaces (`--unshare-all`, `--die-with-parent`, `--new-session`).
-- **Network isolation:** Default `--unshare-net` (zero network). When wrapping a commodity coding agent that needs its own LLM API (`tally box --allow-agent-net -- claude`), network sharing is explicit and **host-credential directories (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, git credential helpers) remain unmounted**; `.git` and `.tally` remain strictly read-only! Note: `tally` itself still has **zero `"net"` authority**—it merely passes `--share-net` to `bwrap` for the child process when explicitly requested by the operator.
-- **Read-only epistemic & Git protection:**
-  - `.git` (and linked worktree common gitdir, resolved carefully via `gitdir` canonicalization so worktree `.git` pointer files cannot be escaped) is mounted `--ro-bind`.
-  - `.tally/` is mounted `--ro-bind` (an agent inside `box` can read decisions/findings/gates and run `tally packet`/`tally stale`/`tally find`, and write draft proposals to an isolated `.tally-box-outbox/` staging directory if granted, **never** modifying `.tally/gates/` or forging receipts!).
-- **Seccomp-BPF filter:** Blocks `ptrace`, `mount`, `bpf`, `kexec_load`, `unshare` nesting escapes, and raw socket creation.
-- **Fail-closed:** If `bwrap` is missing or unprivileged user namespaces are disabled by the host kernel (`H2`), `tally box` refuses to launch with diagnostic `TALLY_E0501 (sandbox-unavailable)`—never silently running unconfined.
-- **Environment sentinel:** Sets `TALLY_BOXED=1` (advisory UX indicator; security never relies on this env var—it relies on RO mounts + host `seal`).
+1. **Membrane 1 — Execution Containment (`tally box -- <cmd>`):** Linux kernel namespaces (`bwrap`) + seccomp-BPF make `.git` and `.tally/` physically read-only to untrusted agent subprocesses while isolating mutations inside a reversible candidate worktree $W_{\text{cand}}$.
+2. **Membrane 2 — Promotion & Egress Gatekeeper (`tally seal` & `tally verify`):** Atomic `flock` + parent-tip CAS commit promotion on the host (`SealCommit.tla`), paired with harness-free clean-clone `tally verify` enforcing `--policy-commit <base>` across both `Boundary::Seal` and `Boundary::Egress` (`git pre-push` / CI).
 
 ---
 
-## 3. Membrane 2: `tally seal` & `tally verify` (`T09`, `T18`, `T19`, Axioms W5, W7)
+## 2. Membrane 1: `tally box -- <cmd>` (`T26`, `T27`, Axioms W5, W7)
 
-### 3.1 Atomic Host Commit Sealing (`tally seal`)
-*Harvest reference (read-only):* `apps/writfold-agent/src/tools/commit.rs` (parent-tip CAS admission) and `commit/provenance.rs` (`git diff-tree -r --root -p -U0 --no-renames` hunk SHA-256 attribution).
+### 2.1 Reversible Candidate Worktree & Linear `SandboxTx`
+- By default, `tally box [--run <id>] -- <cmd>` opens a `#[tauten::must_finish] SandboxTx` over an isolated candidate worktree $W_{\text{cand}}$ under `.git/tally/worktrees/<run_id>/`, leaving the operator's primary working tree $W_0$ **bit-identically untouched** (Axiom W7).
+- `tally box --in-place -- <cmd>` requires explicit operator opt-in on a clean working tree.
+- Abandoning (`tally run abandon <id> --reason "..." --drop-worktree`) unconditionally tears down $W_{\text{cand}}$ and leaves $W_0$ intact (`abandon_unconditional`, `T27`).
 
-`tally seal -m "<msg>" [--cite <decision-or-finding-id>...] [--run <id>] [--stands-for <old-commit>]`:
-1. **Refuses inside box:** Cannot execute when `.git` or `.tally` is read-only.
-2. **Computes diff & owed gates:** Computes $\Delta(R, W_{\text{cand}})$ and collects every gate $g \in \text{.tally/gates/*.toml}$ whose `scope` globs intersect $\Delta$.
-3. **Evaluates Kernel Admission (`tally_kernel::authority::admit_seal`):**
-   - Verifies parent ref CAS preimage (`shown_parent == now_parent`) so concurrent commits cannot race between gate run and seal (defeating Adversary A5 TOCTOU).
-   - Verifies every owed gate $g$ has a deciding receipt in `.tally/runs/` whose `def_digest`, `tree_scope_sha(Tree_cand ↾ g.scope)`, `controls_refused`, and `grade ∈ g.accept` evaluate to `Tri::Yes`.
-   - Verifies all `--cite` IDs exist and are not `Gone` (warns/refuses if an `Accepted` decision covering modified files is `Changed` without being updated or superseded).
-4. **Records Hunk-Level Provenance (`RunEvent::Seal`):**
-   - Parses `-U0` unified diff hunks into `HunkPin { path, start_line, end_line, content_sha256 }`.
-   - Binds `(commit_oid, run_id, stands_for, cited_decisions, deciding_receipts, hunks)` into an immutable `.tally/runs/<YYYY-MM>/<run_id>/<seq>-seal-<commit12>.json` event committed atomically with the sealed tree (or recorded in the run ledger in the exact sealed commit so history is self-contained).
-5. **Advances ref atomically:** Fails cleanly with zero ref mutation and a structured diagnostic listing every unmet/stale gate if any check fails.
+### 2.2 OS Kernel Containment (`bwrap` + Seccomp-BPF)
+*Read-only pattern reference:* Linux `bwrap` + linked-gitdir resolution + seccomp-BPF containment, driven by Ring 0's Lean-proved `packet_provenance::box_plan`:
+- **Namespaces:** `--unshare-all`, `--die-with-parent`, `--new-session`.
+- **Network isolation (Zero `"net"` in `tally`):** Default `--unshare-net`. When wrapping a commercial coding agent that talks to its own LLM provider (`tally box --allow-agent-net -- claude`), `tally` passes `--share-net` to `bwrap` for the child while keeping **host credentials (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, git credential helpers) unmounted** and `.git` / `.tally/` read-only. `tally` itself never holds `"net"` authority.
+- **Read-only Git & ledger mounts:** Canonicalizes `.git` and any linked common `gitdir` (`commondir`) and mounts both, plus `.tally/`, with `--ro-bind` (`box_plan_never_grants_writable_git_or_tally`).
+- **Seccomp-BPF:** Blocks `ptrace`, `mount`, `umount2`, ` pivot_root`, `bpf`, `kexec_load`, nested `unshare`/`setns` escapes, and raw sockets.
+- **Fail-closed (`H2`):** Missing `bwrap` or disabled user namespaces fail immediately with `TALLY_E0501 (sandbox-unavailable)` — never falling back to unconfined execution.
 
-### 3.2 Zero-Trust Independent Verification (`tally verify`, `T19`)
-`tally verify [<base>..<head>] [--policy-commit <oid>] [--jsonl]`:
-- Designed for clean clones, PR review, and CI (zero trust in local caches or agent claims).
-- Loads gate definitions from `--policy-commit` (default: `<base>`, preventing an untrusted branch from weakening its own `.tally/gates/` in the same PR!).
-- For every commit in `<base>..<head>` (or the aggregate diff `<base>..<head>`), computes owed gates, checks receipt bindings against actual Git tree scope digests, verifies negative-control refusal counts, and rejects any `Reported`-only laundering attempt (`T20`).
-- Emits `VerifyVerdictRow` (`Stream<Rec<VerifyVerdict>>`) and exits `0` iff `Tri::Yes`, non-zero otherwise.
+---
 
-### 3.3 Rebase-Surviving `tally why path:line` (`T09`, Axiom W7)
+## 3. Membrane 2: `tally seal`, `tally verify` & Rebase-Surviving `tally why` (`T28–T32`)
+
+### 3.1 Atomic Host Commit Sealing (`tally seal`, `SealCommit.tla`)
+`tally seal -m "<msg>" [--cite <record-id>...] [--run <id>] [--stands-for <old-commit>] [--jsonl]`:
+1. **Refuses inside `tally box`** (where `.git` and `.tally/` are read-only).
+2. **Acquires exclusive `.git/tally/seal.lock` (`flock`)** inside a `#[tauten::must_finish] SealTx`.
+3. **Computes diff, taints & owed obligations:** Evaluates $\Delta(\text{HEAD}, W_{\text{cand}})$, active `UnconditionedWrite` taints on the run, cited `Judgment` freshness/modality, and all `Boundary::Seal` obligations matching $\Delta$.
+4. **Evaluates Ring 0 `packet_provenance::admit_seal` (`admit_seal_sound`):**
+   - Verifies parent ref CAS preimage (`shown_parent == now_parent`) so concurrent commits cannot race between gate run and seal.
+   - Verifies `active_taints == 0` (any `PostToolUse` `UnconditionedWrite` taint must have been cleared by passing owed obligations on the post-write tree).
+   - Verifies `policy_digest` matches and every matching `Mode::Enforce` `Boundary::Seal` obligation evaluates to `Tri::Yes` via `admission::admit_effect` (honoring `accept = ∅` prohibitions, negative controls, and discrete modalities).
+5. **Commits `-U0` Hunk Provenance Atomically:**
+   - Extracts `-U0 --no-renames` unified diff hunks (`HunkPin { path, start_line, end_line, content_sha256 }`) and writes `RunEvent::Seal` (`<= 16 KiB` refined) bound to the sealed tree/commit before advancing the branch ref via CAS (`SealTx::commit`). On any failure or power loss, the target ref remains cleanly at `shown_parent`.
+
+### 3.2 Harness-Free Verification Across `Seal` & `Egress` (`tally verify`, `T29`, `T30`)
+`tally verify [<base>..<head>] [--boundary seal|egress] [--policy-commit <oid>] [--jsonl]`:
+- Operates strictly over read-only ports (`FsRead`, `GitRead`, `IndexRead`) with zero harness dependencies—guaranteeing **100% parity** across local `git pre-push`, clean-clone PR review, and CI.
+- Loads `.tally/schema.toml` and `.tally/gates/*.toml` strictly from `--policy-commit` (default: `<base>`), defeating **Adversary A5** (a branch cannot pass `tally verify` by deleting or weakening `.tally/gates/` in the same PR!).
+- At `--boundary egress` (`T29`, invoked by `git pre-push` or release pipelines), additionally checks all `Boundary::Egress` obligations (including coupled `ProductPin` freshness and prohibited-egress `accept = ∅` rules).
+- Streams `VerifyVerdictRow` JSONL and exits `0` iff `Tri::Yes`.
+
+### 3.3 Rebase-Surviving `tally why <path>:<line>` (`T31`, Axiom W7)
 `tally why <path>:<line> [--jsonl | --locs]`:
-1. Runs `gix` blame on `<path>:<line>` to find the introducing commit `C` and exact line/hunk content hash `H`.
-2. Passes `(C, path, line, H)` and all `RunEvent::Seal` records to Ring 0 (`tally_kernel::provenance::resolve_why`):
-   - **Exact match (`Current`):** `Seal.commit == C` and hunk covers `(path, line)`.
-   - **Rebase / cherry-pick match (`MovedByContent`):** `C` has no direct seal, **and** a unique `Seal` hunk matches `(path, content_sha256 == H)` (surviving `git rebase` or `git commit --amend`!).
-   - **Explicit hop match (`MovedByHop`):** A newer `Seal` records `stands_for == old_commit` linking to the original justification.
-   - **Absent (`Unrecorded`):** Emits honest `Unrecorded` status with commit OID—never fabricates a guess.
-3. Joins the matched `Seal` to its cited `Decision`s, `Finding`s, and `Receipt`s and streams `ProvenanceRow` (`--jsonl` for `seam` / `duckdb`, or `--locs` to jump straight to the cited decision in `strop`).
+1. Uses offline `gix` blame to identify introducing commit `C` and normalized hunk content SHA-256 `H`.
+2. Delegates resolution to Ring 0 `packet_provenance::resolve_why`:
+   - `Current`: `Seal.commit == C` and hunk covers `(path, line)`.
+   - `MovedByContent`: `C` was rebased/amended/cherry-picked, and a unique `Seal` hunk matches `(path, content_sha256 == H)`.
+   - `MovedByHop`: A newer `Seal` chain links `stands_for` back to the justifying `Seal`.
+   - `Unrecorded`: Honest `Unrecorded` verdict (`why_unsealed_returns_unrecorded`) — zero heuristic fabrication.
+3. Joins matched `Seal` records to their cited `Judgment`s and `Mechanical`/`HumanAttested` receipts, emitting `ProvenanceRow` (`--jsonl`) or `ColletLocV1` (`--locs`).
 
 ---
 
-## 4. Thin Harness Bridges (`tally hook`, `< 1,000 SLOC`) & `tally doctor`
+## 4. Thin `< 1,000` SLOC Harness Bridges (`tally hook`) & `tally doctor` (`T01`, `T19`, `T25`, `T29`)
 
-To integrate seamlessly with **every** coding agent on the workstation without bloating `tally`:
+### 4.1 Unified Hook Lifecycle (All Targets Share One Ring-2 Driver)
+`tally hook {claude, pi, agy, harness, git}` installs or evaluates thin adapters (`< 1,000` prod Rust SLOC total across all 5 targets) backed by one pure Ring-2 hook driver:
 
-| Bridge Target | Command | What It Installs / Emits (Strictly Thin) |
-| :--- | :--- | :--- |
-| **Claude Code (`claude`)** | `tally hook claude` | `SessionStart` (`tally packet --budget 8192`), `PreCompact` (`tally packet --budget 6144`), fast `< 15 ms` read-only `PreToolUse` impact/gate reminder (`tally impact --jsonl`), `Stop` checkpoint prompt. |
-| **Pi (`pi`)** | `tally hook pi` | Minimal hook/extension snippet invoking `tally packet` on session start/resume and `tally impact` on file edits. |
-| **Antigravity (`agy`)** | `tally hook agy` | Skill/hook config pointing `agy` to `tally packet`, `tally cite`, `tally gate run`, and `tally seal`. |
-| **Standalone Harness (`writfold-dev`)** | `tally hook harness` | Standard JSONL protocol contract (`tally packet --jsonl`, `tally box -- <cmd>`, `tally seal --jsonl`, `tally impact --jsonl`)—zero reverse dependency from `tally` to any harness crate. |
-| **Git (`git`)** | `tally hook git` | Thin `pre-commit` / `pre-push` hook delegating to `tally verify --staged` / `tally verify @{u}..HEAD`. |
+| Lifecycle Event | Action (`< 15 ms` warm, `stratified_no_deadlock`) |
+| :--- | :--- |
+| **`SessionStart`** | Auto-discovers subject-keyed active/dormant run and injects `tally packet --budget 8192`. |
+| **`PreToolUse`** | Evaluates `Boundary::Mutate` / `Boundary::Egress` obligations over read-only overlay (`Stratum::RemediationAndRead` tools always pass!), appends 4-state `HookEventRow` to XDG telemetry via `O_APPEND`, and blocks on `MatchedDeny { enforced: true }` or `EvalError`. |
+| **`PostToolUse`** | Records observed file/slice digests into session witness trace (`tally witness record`); if out-of-band shell mutation modified scoped paths without pre-tool conditioning, records `UnconditionedWrite` taint on active run (`T19`). |
+| **`SubagentStop`** | Monotonically merges completed child subagent witness trace digests into parent session trace (`T18`). |
+| **`PreCompact`** | Executes `tally witness cut` (`Cut(k)`, `cut_never_turns_durable`) and re-projects `tally packet --budget 6144` (`T03`). |
+| **`git pre-commit` / `pre-push`** | Delegates to `tally verify --staged --boundary seal` and `tally verify @{u}..HEAD --boundary egress` (`T29`). |
 
-### `tally doctor`
-Read-only environment & wiring verification (`--jsonl` supported):
-- Verifies `git` repository discovery and `.tally/` schema validity.
-- Verifies Linux `bwrap` availability and unprivileged user-namespace capability (`H2`) via a tiny self-test probe.
-- Verifies Collet (`seam`, `stride`, `reel`), `strop`, and `duckdb` availability on `PATH` (informational, non-fatal).
-- Verifies installed `tally hook` files are current and unbroken.
-- Reports lock-free index status (snapshot age vs `HEAD`, zero write locks acquired).
+### 4.2 `tally doctor` (`T01`)
+Read-only diagnostic command (`tally doctor [--jsonl]`, `DoctorCheckRow`) verifying:
+- Workspace discovery, `.tally/schema.toml` well-formedness, and `.tally/gates/*.toml` parse/digest health.
+- Offline mounted repo ODB reachability (`GIT_NO_LAZY_FETCH=1` check).
+- Linux `bwrap` + unprivileged user-namespace + seccomp self-test probe (`H2`).
+- Lock-free SQLite overlay `CURRENT` snapshot age vs `HEAD` (acquiring zero write locks).
+- Installed `tally hook` freshness and XDG `{spool,telemetry,traces}` writeability (`O_APPEND` check).
+- Optional Borrowed Giants availability (`seam`, `stride`, `reel`, `strop`, `duckdb`).

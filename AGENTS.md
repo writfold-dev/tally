@@ -39,22 +39,14 @@ Read this file and the [RFC Registry](docs/rfcs/README.md) before modifying anyt
 - No `unwrap`, `expect`, `panic!`, slice indexing `s[i]`, unchecked arithmetic, `todo!`, `dbg!`, or `#[allow]` outside tests (`overflow-checks = true` in release). Outside Ring 0, rare lint exceptions use `#[expect(lint, reason = "...")]`; Ring 0 has **none**.
 - Prove the gate is live via non-workspace `tests/tauten-planted/` asserting exact detections of `TAU-E001` (direct, transitive & planted `"net"`), `TAU-M002`, `TAU-M004`, `TAU-M005`, `TAU-P002`, `TAU-R006`, `TAU-A020`, `TAU-U003`.
 
-### Iron Law 5 — Quantitative Budgets
-- **Total 5-ring workspace budget:** **`~19,500` prod Rust SLOC**:
-  - Ring 0 `crates/tally-kernel`: **`~3,950` prod SLOC** across **5 pure `#![no_std]` calculi**:
-    1. `tri_account` (`~400` SLOC)
-    2. `witness` (`~750` SLOC)
-    3. `judgment` (`~950` SLOC)
-    4. `admission` (`~900` SLOC)
-    5. `packet_provenance` (`~950` SLOC)
-  - Ring 1 `crates/tally-records`: `~3,200` prod SLOC
-  - Ring 2 `crates/tally-engine`: `~5,400` prod SLOC
-  - Ring 3 `crates/tally-host`: `~4,150` prod SLOC
-  - Ring 4 `crates/tally-cli` + Edge `crates/tally`: `~2,800` prod SLOC (with `tally hook` strictly **`< 1,000` prod SLOC**)
+### Iron Law 5 — Architectural Scale Bands & Hard Operational Budgets
+- **Advisory SLOC scale band (NOT a hard CI gate):** Aim for a compact **`~15k–25k` prod Rust SLOC** workspace so the codebase stays fast to read, audit, and prove — never golf code or trip implementers over a rigid total line-count ceiling; Tauten's per-function cognitive-complexity and nesting rules enforce real modularity:
+  - Ring 0 `crates/tally-kernel`: compact **`~3k–5k` prod SLOC** target across **5 pure `#![no_std]` calculi** (`tri_account`, `witness`, `judgment`, `admission`, `packet_provenance`) so Charon/Aeneas extraction stays fast.
+  - Rings 1–4 (`tally-records`, `tally-engine`, `tally-host`, `tally-cli` + `tally`): keep each ring lean and single-purpose, with `tally hook` staying a thin translator layer rather than duplicating engine logic.
 - **CLI surface:** **14 orthogonal command groups** (`init`, `record`, `find`, `ingest`, `stale`, `impact`, `run`, `witness`, `gate`, `packet`, `box`, `seal`/`verify`, `why`, `hook`/`gc`/`doctor`).
-- **`RunEvent` / `OutboxEntry` / `LedgerEvent` persisted size ceiling:** `#[tauten::refined(byte_len <= 16384, serde)]`.
-- **Lean 4 proof + `Tauten.Calibrate` wall-clock budget:** **`< 2 minutes`** end-to-end across all **25 calibrated theorems**.
-- **Warm read/hook latency (C3):** **`< 15 ms`** p95 lock-free over `I(HEAD:.tally) ⊕ Δ_dirty` (zero `CURRENT` pointer).
+- **`RunEvent` / `OutboxEntry` / `LedgerEvent` persisted size ceiling (hard type invariant):** `#[tauten::refined(byte_len <= 16384, serde)]`.
+- **Lean 4 proof + `Tauten.Calibrate` wall-clock target:** **`< 2–3 minutes`** end-to-end across all **25 calibrated theorems**.
+- **Warm read/hook latency target (C3):** **`< 15 ms`** p95 lock-free over `I(HEAD:.tally) ⊕ Δ_dirty` (zero `CURRENT` pointer).
 
 ---
 

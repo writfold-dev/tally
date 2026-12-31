@@ -70,7 +70,7 @@ Replaces iterative SCC stack (`~450` SLOC) with **25-line monotone Kleene fixed-
 - **Unified Ring-0 DAG Node & Principal Authority Order:**
   - `PrincipalRank ::= AgentUntrusted < HostSession < TrustedVerifier < Operator`
   - `NodeKind ::= AuthoredJudgment { kind_tag: u32, modality: AuthoredModality } | MechanicalReceipt { gate_id: u64, input_digest: Digest32 }` where `AuthoredModality ::= Reported | Witnessed | HumanAttested` *(zero dual Mechanical Judgment vs Receipt split!)*.
-  - **Clean-Clone `effective_principal`:** Because `HostSession` carries no portable cryptographic key, `effective_principal(Witnessed, CleanCloneVerify) = AgentUntrusted` (`Reported`); `HumanAttested` with `sig_valid_under_base_operator` evaluates as `Operator`, and an authenticated `MechanicalReceipt` evaluates as `TrustedVerifier`.
+  - **Clean-Clone `effective_principal` & Historical Key-Epoch Continuity:** Because `HostSession` carries no portable cryptographic key, `effective_principal(Witnessed, CleanCloneVerify) = AgentUntrusted` (`Reported`); `HumanAttested` (and signed curation events) carrying a detached signature valid under `historical_operator_keys \ revoked_operator_keys` evaluate as `Operator` (preserving `Operator` rank across routine honest key rotations while immediately invalidating explicitly `revoked_operator_keys`, and requiring active `operator_keys` on newly added records/events in `verify_range`), and an authenticated `MechanicalReceipt` evaluates as `TrustedVerifier`.
   - **Principal-Ordered Curation (`admit_curation_event`):** Any `Supersede`, `Retire`, `Repin`, or `DemoteToAdvisory` delta `e` targeting `J` is admitted **iff** `e.effective_principal >= J.effective_principal`.
   - **`RecordLifecycle` Semilattice & Softened `Superseded` Standing:**
     - `RecordLifecycle ::= Draft | Active | Superseded { by_ids: &[u64] } | Retired` (`Draft < Active < Superseded(S1 ∪ S2) < Retired`).
@@ -141,7 +141,7 @@ Implements the complete multi-PR zero-trust `verify_range` decision core:
   # --- PLANE B: Operator(base)-Protected Policy & Trust Roots (verify loads from <base>!) ---
   config.toml                                   # Repo settings, [repos] local mounts, max_blob_bytes, default budget
   schema.toml                                   # Open user-defined [[kinds]] & [[link_types]]
-  trust.toml                                    # Public keys ONLY (operator_keys, verifier_keys; ZERO private keys!)
+  trust.toml                                    # Public keys ONLY (operator_keys, historical_operator_keys, revoked_operator_keys, verifier_keys; ZERO private keys!)
   gates/<slug>.toml                             # Unified Obligations (ONE mount_globs M, toolchain_closure_digest, self-contained controls)
 
   # --- PLANE A: Grow-Only Content-Addressed Set-Union Semilattice (planeA(base) <= planeA(head)!) ---

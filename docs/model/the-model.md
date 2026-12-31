@@ -18,7 +18,7 @@ To keep daily engineering effortless while making merge soundness rock-solid, `t
 Principals form a total authority order:
 $$\mathsf{AgentUntrusted} < \mathsf{HostSession}(\text{session\_id}) < \mathsf{TrustedVerifier}(\text{key\_id}) < \mathsf{Operator}(\text{key\_id})$$
 
-1. **Human Operator ($\mathcal{H}$):** High judgment, low I/O bandwidth, zero retyping (**C2**), holding SSH/GPG hardware-backed or passphrase-protected `Operator` keys (`.tally/trust.toml` public keys; bootstrap at initial root commit, rotated/revoked via `Operator(base)`-signed Plane-B diffs).
+1. **Human Operator ($\mathcal{H}$):** High judgment, low I/O bandwidth, zero retyping (**C2**), holding SSH/GPG hardware-backed or passphrase-protected `Operator` keys (`.tally/trust.toml` public key-epoch chain: active `operator_keys`, monotonically retained `historical_operator_keys` so honest key rotation never demotes prior-epoch `HumanAttested` records against unsigned `Retire`/`Supersede`, and monotonically grow-only `revoked_operator_keys` immediately invalidating compromised keys).
 2. **Untrusted Stochastic Agent Loop ($\mathcal{L}_{\text{LLM}} / \mathcal{A}$, `AgentUntrusted`):** Stateless conditional token sampler $P(y \mid x_{\le W})$, finite window $W$, $\varepsilon > 0$ hallucination rate (`agy`, `claude`, `pi`, standalone harness).
 3. **Verifiable Ground-Truth World ($\mathcal{W}$):** Local and mounted offline repository Git ODBs (`GIT_NO_LAZY_FETCH=1`), baseline tree $W_0$, reversible candidate worktrees $W_{\text{cand}}$, and **hermetic `bwrap` verifiers** mounting **only `tree ↾ M_g` RO** + pinned `toolchain_closure` RO (`--unshare-net`).
 4. **Content-Addressed Two-Plane Git Ledger (`.tally/`), Tree-SHA Overlay & Non-Git XDG State:**

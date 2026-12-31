@@ -1,94 +1,88 @@
 # The Model ($\mathcal{M}_{\text{tally}}$)
 
-> **Tally is a model-free, network-free, Git-native epistemic ledger and boundary gatekeeper built on five universal mathematical primitives — binding open-schema judgments, negative refutations, and mechanical verification receipts to content-addressed witness pins across repositories, projecting budget-monotone anti-rot context into *any* coding agent (`agy`, `claude`, `pi`, standalone harness), and enforcing fail-closed boundary admission across mutation, commit sealing, and egress.**
+> **Tally is a model-free, network-free, Git-native epistemic ledger and boundary gatekeeper built on five universal mathematical primitives — binding open-schema judgments, negative refutations, and cryptographically or hermetically verified receipts to content-addressed witness pins across repositories, projecting budget-monotone anti-rot context into *any* coding agent (`agy`, `claude`, `pi`, standalone harness), and enforcing zero-trust boundary admission across mutation, commit sealing, and egress.**
 
 ## 1. The Split-Tally Principle
 
-A medieval split tally stick was notched and split lengthwise into **stock** and **foil**: neither party could alter its half without failing to match the other. In `tally`, every durable epistemic judgment and verification receipt is notched to **content-addressed witness pins** ($\Pi$) in the verifiable world $\mathcal{W}$. Whenever witnessed bytes, coupled external snapshots, TTL windows, or cited upstream premises drift, `tally` withdraws settled standing automatically.
+A medieval split tally stick was notched and split lengthwise into **stock** and **foil**: neither party could alter its half without failing to match the other. In `tally`, every durable epistemic judgment and verification receipt is notched to **content-addressed witness pins** ($\Pi$) in the verifiable world $\mathcal{W}$ under explicit principals and cryptographic/execution trust roots ($\mathcal{R}_{\text{trust}}$). Whenever cited byte slices are modified or deleted, coupled external snapshots drift, or upstream premises are superseded, `tally` withdraws settled standing automatically—without false-positive storms when unrelated lines change or formatting runs.
 
 ---
 
-## 2. Five Physical Substrates, Adversaries (`A1–A9`) & Host Assumptions (`H1–H5`)
+## 2. Five Physical Substrates, Principals, Adversary System & Host Assumptions
 
-### Five Physical Substrates
-1. **Human Engineer ($\mathcal{H}$):** High judgment, low I/O bandwidth, zero retyping (**C2**), explicit outside-box `HumanAttested` identity (`--by <human> --reason "..."`).
-2. **Stochastic Token Oracle & Commodity Agent Loop ($\mathcal{L}_{\text{LLM}} / \mathcal{A}$):** Stateless conditional token sampler $P(y \mid x_{\le W})$, finite context window $W$, $\varepsilon > 0$ hallucination rate, parent + `SubagentStop` child session traces (`agy`, `claude`, `pi`, standalone harness).
-3. **Verifiable Ground-Truth World ($\mathcal{W}$):** Local and mounted offline repository Git ODBs (`GIT_NO_LAZY_FETCH=1`), live file tree $\mathcal{T}_{\text{fs}}$, reversible candidate worktrees $W_{\text{cand}}$, and deterministic mechanical verifiers $\mathcal{V}$.
-4. **Durable Epistemic Memory ($\mathcal{K} + \mathcal{R}$) & Non-Git XDG State:**
-   - Git-tracked conflict-free semilattice (`.tally/`): open `.tally/schema.toml`, universal `Judgment`s, unified `Obligation`s (`.tally/gates/`), `SnapshotMeta`, and `<= 16 KiB` refined `RunEvent`s.
-   - Derived lock-free read-only SQLite overlay (`.git/tally/indexes/`): $I(\text{HEAD}) \oplus \Delta_{\text{dirty}}$.
-   - Non-Git local state (`$XDG_STATE_HOME/tally/`): SHA-256 raw log/snapshot `spool/`, `O_APPEND` 4-state `telemetry/`, and ephemeral session witness `traces/`.
-5. **Two-Membrane Capability Boundary ($\mathcal{G}$):**
-   - *Membrane 1:* OS kernel containment (`tally box -- <cmd>` via Linux `bwrap` RO-`.git`/RO-`.tally` + seccomp-BPF).
-   - *Membrane 2:* Deterministic host commit sealing & clean-clone verification (`tally seal` / `tally verify --policy-commit`).
+### Five Physical Substrates & Explicit Principals
+Every transition is tagged with $\mathsf{Principal} ::= \mathsf{AgentUntrusted} \mid \mathsf{HostSession}(\text{id}) \mid \mathsf{TrustedVerifier}(\text{key\_id}) \mid \mathsf{Operator}(\text{key\_id})$ against **`TrustRoot(base)`** (`.tally/trust.toml` + `.tally/gates/*.toml` loaded strictly from `<base>`):
+
+1. **Human Operator ($\mathcal{H}$):** High judgment, low I/O bandwidth, zero retyping (**C2**), holding offline Ed25519 / OpenSSH `Operator` keys (`.tally/trust.toml`) for signed `HumanAttested` records and single-tree `BreakGlassWaiver`s strictly outside `tally box`.
+2. **Untrusted Stochastic Agent Loop ($\mathcal{L}_{\text{LLM}} / \mathcal{A}$, `AgentUntrusted`):** Stateless conditional token sampler $P(y \mid x_{\le W})$, finite window $W$, $\varepsilon > 0$ hallucination rate (`agy`, `claude`, `pi`, standalone harness).
+3. **Verifiable Ground-Truth World ($\mathcal{W}$):** Local and mounted offline repository Git ODBs (`GIT_NO_LAZY_FETCH=1`), baseline tree $W_0$, reversible candidate worktrees $W_{\text{cand}}$, and **hermetic `bwrap` verifiers** mounting **only `W ↾ (scope ∪ inputs)` RO** (`--unshare-net`).
+4. **Two-Plane Git Ledger (`.tally/` + `refs/tally/seals`), Tree-SHA Overlay & Non-Git XDG State:**
+   - **Plane A (Conflict-Free Set-Union Join-Semilattice):** Portable Git-tracked `.tally/blobs/sha256/` CAS (`BlobPin` snapshots + `-U0` seal hunk tables), `<= 16 KiB` refined `.tally/runs/` events, immutable `.tally/records/<kind>/<slug>.md` creations (`supersedes` declared in the *new* file), append-only `.tally/events/` (`SnapshotMeta`, `ConfirmedNotModified`, `Retire`, `Repin`, `AckStale`, `BreakGlassWaiver`), and `refs/tally/seals`.
+   - **Plane B (Standard Git 3-Way Merge):** `.tally/{config,schema,trust}.toml`, `.tally/gates/*.toml`, and `Draft` prose edits.
+   - **Zero-Pointer Tree-Addressed Overlay:** `.git/tally/indexes/index-<head_tally_tree_sha>.sqlite` (`SQLITE_OPEN_READONLY` across 16 concurrent worktrees, zero `CURRENT` pointer) + in-memory $\Delta_{\text{dirty}}$.
+   - **Non-Git XDG State (`$XDG_STATE_HOME/tally/`):** Non-cited verifier stdout/stderr `spool/`, `O_APPEND` 4-state `telemetry/`, and session-local witness `traces/`.
+5. **Two-Membrane Enforcement ($\mathcal{G}$) vs Cooperative Hooks:**
+   - *Cooperative Hooks (`tally hook`, `!box`):* Fast `< 15 ms` local session guardrails and 4-state telemetry sensors (explicitly cooperative, never misrepresented as an OS security sandbox).
+   - *Membrane 1 (`tally box -- <cmd>`):* OS `bwrap` + seccomp containment with RO `.git`/`.tally`, unmounted keys/credentials, and writable `$TALLY_OUTBOX` promoted strictly as `(AgentUntrusted, Modality::Reported)`.
+   - *Membrane 2 (`tally seal` & `tally verify(base, head)`):* Paradox-free commit trailers + `.tally/blobs/` hunk CAS + `refs/tally/seals`, paired with **timeless zero-trust `tally verify`** (zero `Clock` port; never trusts unsigned PR receipts—either re-executes hermetically via `--exec` or verifies offline Ed25519 `TrustedVerifier`/`Operator` signatures from `TrustRoot(base)`).
 
 ### Named Adversaries (`A1–A9`)
-- **A1:** Stochastic hallucination, partial-scan overclaiming ($\forall$ from truncated scans), & citing unwitnessed files.
-- **A2:** Silent structural, temporal, coupled (`ProductPin`), & transitive citation-DAG epistemic rot.
-- **A3:** Epistemic laundering (mutating or auto-promoting `Reported` prose or `Cut(k)` compaction summaries into settled truth).
-- **A4:** Context window pollution & silent `head -n` truncation dropping owed obligations or `Negative` dead-ends.
-- **A5:** Out-of-band shell writes (`python3 -c` bypassing pre-tool hooks), TOCTOU edits between gate pass and commit, & branches weakening `.tally/gates/` in the same PR.
-- **A6:** Multi-agent SQLite write-lock stalls, filename collisions, & keyless orphaned runs.
-- **A7:** Vacuous verifiers (`exit 0` on broken code) & vacuous soak rules (`10,000` `Unmatched` events with `0` errors promoted as "soaked").
-- **A8:** Implicit network / lazy-fetch side effects in partial/promisor or multi-repo clones.
-- **A9:** Git ODB bloat from raw test logs and dirty working trees from hook telemetry.
+- **A1:** Stochastic hallucination, partial-scan overclaiming (defeated by host-computed conserved `Account`), & citing unwitnessed files.
+- **A2:** Silent structural, coupled (`ProductPin`), & lifecycle rot—plus false-refutation alert storms on unrelated file edits or `cargo fmt`.
+- **A3:** Forging unsigned `.tally/runs/*.json` receipts in a PR, `$TALLY_OUTBOX` modality escalation, or conflating `ContextCut(k)` / child summaries with live direct reads.
+- **A4:** Context truncation dropping owed obligations, or historical stale/negative records permanently wedging fixed packet budgets.
+- **A5:** Out-of-band shell writes, `build.rs` host escapes during `gate run`, undeclared files/env values outside `scope ∪ inputs`, & PRs weakening `.tally/gates/`.
+- **A6:** Multi-worktree SQLite write locks, shared `CURRENT` pointer thrashing, in-place metadata merge conflicts, & broken base-gate wedges.
+- **A7:** Uncontrolled or vacuous `exit 0` verifiers & vacuous `Unmatched`-only soak promotions.
+- **A8:** Implicit promisor network fetches & retroactive wall-clock `TTL` failures on historical commits.
+- **A9:** Non-portable XDG-only `BlobPin`s vs Git ODB bloat from raw test stdout/stderr logs.
 
 ### Host Assumptions (`H1–H5`)
-- **H1:** Collision-resistant Git ODB digests + atomic POSIX `fsync(2)` / `rename(2)` within a filesystem.
-- **H2:** Linux `bwrap` namespaces + seccomp-BPF enforce RO bind mounts and isolation (fail-closed `TALLY_E0501` if absent).
-- **H3:** Mechanical verifiers are deterministic over `(Tree ↾ scope, Tree ↾ inputs, argv, env_allow)` (or carry explicit `ttl_ms`).
-- **H4:** Operator controls host credentials, outside-box `tally seal` / `HumanAttested` sign-off, and CI `--policy-commit`.
-- **H5:** Local POSIX `O_APPEND` writes $\le 4096$ bytes to XDG telemetry are atomic across concurrent hooks, and `flock(2)` serializes host `tally seal`.
+- **H1:** Git ODB / SHA-256 collision resistance, Ed25519 EUF-CMA unforgeability, & atomic POSIX `fsync(2)` + `rename(2)`.
+- **H2:** Linux `bwrap` namespaces + seccomp-BPF enforce RO mounts, sparse `scope ∪ inputs` roots, and `--unshare-net` (fail-closed `TALLY_E0501`).
+- **H3:** Hermetic verifiers see only `(Tree ↾ (scope ∪ inputs), toolchain_mounts, env_allow)` with `--unshare-net`, enforcing determinism over `(pin_sha, def_digest)` by OS isolation.
+- **H4:** Private `TrustedVerifier` and `Operator` signing keys stay outside `tally box` and untrusted PRs; CI anchors `--policy-commit` to `<base>`.
+- **H5:** POSIX `O_APPEND` writes $\le 4096$ bytes to XDG telemetry are atomic, and `flock(2)` serializes host `tally seal`.
 
 ---
 
 ## 3. The Five Universal Primitives
 
-### Primitive 1 — Closed Pin Algebra ($\Pi$) & 2D Homomorphism
-$$\pi ::= \mathsf{SlicePin}(\text{repo}, \text{path}, \text{span}, h_{\text{blob}}, h_{\text{span}}) \mid \mathsf{TreePin}(\text{repo}, \text{globs}, h_{\text{tree}}) \mid \mathsf{RecordPin}(\text{id}, h_{\text{blob}}) \mid \mathsf{BlobPin}(\text{uri}, h_{\text{sha256}}, t_{\text{obs}}) \mid \mathsf{ProductPin}(\pi_1, \pi_2)$$
-- Maps `Structural` (`Exact | Relocated(Loc') | Modified | Missing | PromisorMissing | Cycle`) $\times$ `Temporal` (`Timeless | WithinTtl | ConfirmedNotModified{sha_eq, within_ttl} | Expired | ClockSkew`) $\to \mathsf{FreshnessVerdict} \to \mathsf{Tri}$.
-- Only `(Exact, Timeless | WithinTtl | ConfirmedNotModified{sha_eq: true, within_ttl: true})` yields `Tri::Yes`; `Modified`, `Missing`, or `sha_eq == false` yields `Tri::No`; `Relocated`, `PromisorMissing`, `Cycle`, `Expired`, or `ClockSkew` yields `Tri::Unknown`.
-- Homomorphism: $\mathsf{eval}(\mathsf{ProductPin}(\pi_1, \pi_2)) = \mathsf{eval}(\pi_1) \wedge_K \mathsf{eval}(\pi_2)$.
+### Primitive 1 — Closed Pin Algebra ($\Pi$), 4-Way `SlicePin` & Dual `EvalMode`
+$$\pi ::= \mathsf{SlicePin}(\text{repo}, \text{path}, [b_{\text{lo}}, b_{\text{hi}}), [l_{\text{lo}}, l_{\text{hi}}], h_{\text{blob}}, h_{\text{slice}}) \mid \mathsf{TreePin}(\text{repo}, \text{globs}, h_{\text{tree}}) \mid \mathsf{RecordPin}(\text{id}, h_{\text{blob}}) \mid \mathsf{BlobPin}(\text{uri}, h_{\text{sha256}}, t_{\text{obs}}, \text{ttl}) \mid \mathsf{ProductPin}(\pi_1, \pi_2)$$
+- **Honest `SlicePin` Scope:** Witnesses the cited slice of `path` only; cross-file invariants require a `TreePin` / `Mechanical` `Obligation`.
+- **4-Way Structural Semantics (`Stale != Refuted`):** `Intact` (`h_blob` equal **or** `blob'[b_lo..b_hi]` matches `h_slice` despite edits elsewhere in `path`) $\mapsto$ `Tri::Yes`; unique relocation (`match_count == 1`) $\mapsto$ `Moved(Loc')` (`Tri::Yes`); modified (`cargo fmt` / edit) or duplicate (`match_count > 1`) on existing file $\mapsto$ **`Tri::Unknown` (*Stale*)**; deleted target (`Gone`) $\mapsto$ **`Tri::No` (*Invalidated*)**.
+- **Dual Temporal Mode:** `EvalMode::TimelessVerify` (`tally verify`, zero `Clock` port, completely clock-independent) vs `EvalMode::LiveAt(now_ms)` (`tally stale`, `packet`, `gate status`, where `Expired -> Tri::Unknown` and SHA-verified `ConfirmedNotModified` renews in $O(1)$).
+- **Homomorphism:** $\mathsf{eval}(\mathsf{ProductPin}(\pi_1, \pi_2), m) = \mathsf{eval}(\pi_1, m) \wedge_K \mathsf{eval}(\pi_2, m)$.
 
-### Primitive 2 — Universal Judgment DAG ($\mathcal{K}$)
-One universal Ring-0 object (**zero hardcoded domain nouns**):
-$$J = (\text{id},\ \text{kind\_tag}: \texttt{u32},\ \text{polarity} \in \{\mathsf{Affirmative}, \mathsf{Negative}\},\ \text{subjects}: \mathsf{NonEmptySet}\langle\mathsf{SubjectKey}\rangle,\ \mu: \mathsf{Modality},\ \text{lifecycle}: \mathsf{Lifecycle},\ \Pi,\ \text{deps},\ \delta_{\text{def}},\ A: \mathsf{Account},\ v_0: \mathsf{Tri})$$
-- **4 discrete non-promotable modalities:** $\mathsf{Reported} \mid \mathsf{Witnessed} \mid \mathsf{Mechanical} \mid \mathsf{HumanAttested}$ (`modality_immutable`).
-- **Universal lifecycle:** $\mathsf{Draft} \mid \mathsf{Active} \mid \mathsf{Superseded}(\mathsf{Id}) \mid \mathsf{Retired}$.
-- **Open user vocabulary:** `.tally/schema.toml` defines `[[kinds]]` and `[[link_types]]`; citation cycles map deterministically to `Cycle -> Tri::Unknown`.
+### Primitive 2 — Universal Judgment DAG ($\mathcal{K}$) & Tarjan SCC Fold
+One universal Ring-0 object (**zero domain or harness nouns**):
+- **Formalized `SubjectKey`:** `PathPrefix(CanonicalRelPath) | SymbolSlug(CanonicalSlug)` (non-empty on every `Judgment` and `Run`).
+- **4 Discrete Non-Promotable Modalities:** `Reported | Witnessed` *(session-local conditioning)* `| Mechanical | HumanAttested` *(Ed25519 `Operator`-signed)*.
+- **Join-Semilattice `RecordLifecycle` in `v_eff`:** `Draft < Active < Retired < Superseded(NonEmptySet<Id>)` where `Active => Yes`, `Draft => Unknown`, `Retired | Superseded(_) => No`.
+- **Order-Independent Tarjan SCC Fold (`cycle_fold_order_independent`):** Condenses citation cycles into SCCs and folds topologically so cyclic SCCs evaluate uniformly to `Unknown ∧_K local_meet ∧_K external_exit_meet` (`!= Yes`, absorbing `No` order-independently).
 
-### Primitive 3 — Unified Boundary Admission ($\mathsf{Admit}$) & 4-State Sensors
-One `Obligation` schema `(id, boundary ∈ {Mutate, Seal, Egress}, scope, accept ⊆ Modality, verifier, mode ∈ {Enforce, Audit}, soak)`:
-- `accept = ∅` = unconditional prohibition ($\bot$).
-- Trace-backed `cited_was_witnessed_in_trace` (including monotone `SubagentStop` child trace merge).
-- Live-window `Cut(k)` compaction barrier (`cut_never_turns_durable`).
-- `PostToolUse` `UnconditionedWrite` dirty-tree tainting blocking `Seal` until post-write verification succeeds.
-- `Stratum::RemediationAndRead` exemption (`stratified_no_deadlock`).
-- Non-Git XDG `O_APPEND` 4-state telemetry (`Unmatched | MatchedAllow | MatchedDeny{enforced} | EvalError`) with non-vacuous `Audit -> Enforce` promotion (`matched >= min ∧ days >= min ∧ eval_errors == 0`).
+### Primitive 3 — Unified Boundary Admission ($\mathsf{Admit}$), Hermetic Gates & Post-Cut Witness
+- **Hermetic Execution & Complete `def_digest`:** Hashes `obligation.toml || inputs || env_digest(k,v) || toolchain_digest`; runs in `bwrap` mounting **only `scope ∪ inputs` RO** (`hermetic: true`).
+- **Conserved Host `Account` & Non-Vacuous Controls:** Engine computes `judged + policy_excluded + remainder == total_in_scope` (`policy_excluded` strictly from `policy(base).exclude_globs`) and requires `controls.required >= 1` unless `allow_uncontrolled = true`.
+- **Domain-Agnostic Witness:** `DirectRead(d, at_cut >= current_cut)` vs distinct `DelegatedRead` under `ContextCut(k)`.
+- **Break-Glass Waiver & 4-State Soak:** `Operator`-signed single-tree `BreakGlassWaiver` unblocks broken `base` gates; XDG `O_APPEND` telemetry gates `Audit -> Enforce` on `matched >= min_matched > 0 ∧ days >= min_days ∧ eval_errors == 0`.
 
-### Primitive 4 — Subject-Keyed Run Semilattice ($\mathcal{R}$) & Two-Level Reuse
-- Conflict-free `RunEvent` files bounded by `#[tauten::refined(byte_len <= 16384, serde)]` (raw logs spill by SHA-256 to `$XDG_STATE_HOME/tally/spool/`).
-- Mandatory `subjects: NonEmptySet<SubjectKey>` (`run_never_keyless`) + conflict-free `AttachSession(session_id)`.
-- Lifecycle semilattice `Open < Active < {Sealed, Closed, Abandoned(reason)}` (`Dormant` idle projection), where `Abandoned` is unconditionally admitted (`abandon_unconditional`).
-- Automatic two-level reuse: `SubjectKey` context/run matching + `(gate_id, def_digest, pin_sha)` cross-worktree/post-merge receipt reuse.
+### Primitive 4 — Two-Plane Git Ledger & Total Run Join-Semilattice ($\mathcal{R}$)
+- Plane A merges conflict-freely by set union; Plane B uses Git 3-way merge.
+- Total `RunStatus` join-semilattice: `Open < Active < Closed < Abandoned(Set<Reason>) < Sealed(Set<SealId>)` (`abandon_unconditional_and_run_never_keyless`).
+- Paradox-free `tally seal`: `.tally/blobs/<hunks_sha>.blob` + tree-keyed `<= 16 KiB` `RunEvent::Seal` + commit trailers + post-commit `refs/tally/seals`.
 
-### Primitive 5 — Lock-Free Overlay ($I(\text{HEAD}) \oplus \Delta_{\text{dirty}}$), Projector ($\pi_W$) & Provenance
-- `SQLITE_OPEN_READONLY` snapshot + in-memory dirty delta (`< 15 ms`, zero reader locks).
-- Budget-monotone projector $\pi_W$ (`used_bytes <= budget_bytes`, `complete == (omitted_required == 0)`, strict dominance of required tiers over optional background).
-- OS `tally box`, atomic `tally seal` + `tally verify --policy-commit`, and rebase-surviving `tally why path:line` (`Current | MovedByContent | MovedByHop | Unrecorded`).
+### Primitive 5 — Tree-Addressed Overlay ($I(\text{HEAD:.tally}) \oplus \Delta_{\text{dirty}}$) & Liveness Projector ($\pi_W$)
+- Direct `index-<head_tally_tree_sha>.sqlite` `SQLITE_OPEN_READONLY` lookup (`< 15 ms` across 16 worktrees, zero `CURRENT` pointer).
+- Liveness-preserving projector $\pi_W$: `Repin`, `AckStale`, `DemoteToAdvisory`, `Supersede`, and `Retire` move items out of `Required` Tiers 3–4 so fixed budgets recover `complete == true` (`packet_liveness_under_resolution`).
 
 ---
 
-## 4. Meta-Axioms (`M1–M3`) & Domain Axioms (`W1–W8`)
+## 4. Meta-Axioms (`M1–M3`), Domain Axioms (`W1–W8`) & Scale Curation
 
-- **M1 (Completeness & Irredundancy at $k \le 3$):** All `33/33` universal tasks (`T01–T33`) resolve in $\le 3$ stages without `jq` envelope glue, with 100% deletion irredundancy across all 14 CLI command groups.
-- **M2 (Full CRUD, XDG Spool/Telemetry Hygiene & C1–C5 Closure):** Construct/Observe/Supersede-Abandon/GC for every state root; non-Git XDG spool/telemetry; C1–C5 pipe laws.
-- **M3 (Non-Overlapping Formal Faithfulness):** One authoritative machine-checked verifier per failure class ([Verification Boundaries](verification-boundaries.md)).
-- **W1 (2D Pin Homomorphism, `ProductPin` & Transitive Anti-Rot):** `changed_or_coupled_drift_withdraws_yes`, `confirmed_not_modified_renews_iff_sha_eq`, `transitive_rot_propagates`, `GIT_NO_LAZY_FETCH=1` offline promisor safety.
-- **W2 (Open-Schema `Judgment` & Discrete Non-Promotable Modalities):** `modality_immutable`, `settled_invariant_under_agent_ops`, `cited_was_witnessed_in_trace`, `cut_never_turns_durable`.
-- **W3 (Accounted Kleene-3, Negative Controls & Non-Vacuous Soak):** `no_absorbs`, `yes_iff_complete_and_controls_refused`, `unknown_never_admits`, `unmatched_never_satisfies_soak`.
-- **W4 (Subject-Keyed Semilattice, Two-Level Reuse & Lock-Free Overlay):** `run_never_keyless`, `abandon_unconditional`, `event_fold_commutative_and_idempotent`, `(gate_id, def_digest, pin_sha)` reuse, `eval_overlay == eval_full`.
-- **W5 (Unified Boundary Admission & Two-Membrane Closure):** `admit_effect_iff`, `more_obligations_never_admit_more`, `stratified_no_deadlock`, `box_plan_never_grants_writable_git_or_tally`, `admit_seal_sound`.
-- **W6 (Budget-Monotone Projection $\pi_W$):** `packet_respects_budget`, `required_strictly_dominates_optional`, `complete == (omitted_required == 0)`.
-- **W7 (Constant-Complement Candidate Baseline & Rebase-Surviving Provenance):** Bit-identical baseline $W_0$ preservation in `tally box`; `-U0` hunk SHA-256 + `stands_for` attribution in `tally why` (`why_unsealed_returns_unrecorded`).
-- **W8 (Zero Domain Nouns & Zero Ambient Network):** Zero org/workflow domain nouns in Rust or `T01–T33`; zero `"net"` capability across all workspace components.
+- **M1:** `33/33` domain-outcome tasks (`T01–T33`, zero CLI-flag circularity) pass $k \le 3$ BFS, 14-command irredundancy (`tests/basis.rs`), and 1-to-1 real-binary E2E tests (`tests/e2e_basis.rs`).
+- **M2:** Full CRUD/GC, portable `.tally/blobs/` CAS vs non-Git XDG spool/telemetry, and C1–C5 closures.
+- **M3:** One calibrated verifier per failure class ([Verification Boundaries](verification-boundaries.md)).
+- **W1–W8:** 4-way `SlicePin` & Tarjan SCC anti-rot (**W1**), explicit principals, `$TALLY_OUTBOX` `Reported`-only promotion & post-cut `DirectRead` (**W2**), conserved host `Account` & non-vacuous controls/soak (**W3**), two-plane ledger, total semilattices & tree-SHA RO overlay (**W4**), headline zero-trust `verify_soundness` + hermetic `scope ∪ inputs` sandbox + `BreakGlassWaiver` (**W5**), budget-monotone liveness projection (**W6**), reversible $W_0$ & paradox-free rebase provenance (**W7**), and zero domain/Ring-0 harness nouns + zero `"net"` (**W8**).
+- **Scale Curation:** 4-way `SlicePin` prevents false-staleness cascades across multi-thousand-record KBs; `tally stale --contradictions` and `tally doctor` surface `Affirmative`/`Negative` overlaps and `|superseded_by| > 1`; `Operator` signing is reserved for high-leverage root policy/waivers while daily checks run autonomously via hermetic `Mechanical` gates.

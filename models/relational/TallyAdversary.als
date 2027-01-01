@@ -12,7 +12,8 @@
  * WHAT IS MODELLED
  *   - `main` advances, or refuses to advance, one submitted PR at a time. The submitted commit is
  *     arbitrary: any tree, any policy, any parents (merge commits included), any signature that
- *     an honest holder made for any purpose (replay) or that a key held by the adversary can make.
+ *     an honest holder ever made, for any purpose and as often as the submitter likes (replay),
+ *     and any signature that a key held by the adversary can make.
  *   - Key compromise. `Adversary.keys` may change at every step, so an enrolled, active, rotated
  *     or revoked key can leak at any moment, including keys enrolled at bootstrap.
  *   - Plane B as content-addressed policy snapshots; the detached approval binds the pair
@@ -29,16 +30,22 @@
  *   H3  A gate outcome depends only on the gate file and the mounted tree (`HermeticDeterminism`).
  *   H4  An honest CI verifier key signs a passing outcome only after a passing run
  *       (`HonestVerifierReportsTruth`).
- *   D1  Operator diligence: an honestly signed policy diff does not newly enrol a key that the
- *       adversary already holds (`diligentApproval`). This is an assumption about people. It is
- *       not a consequence of EUF-CMA, and `tally` cannot check it.
- *   D2  The bootstrap commit is trusted: no revocation yet, historical = active, and its signed
+ *   P1  Platform: `main` moves only by a merge that `verify` accepted, and `verify` gets the real
+ *       tip as its base. Branch protection without force-push must ensure both.
+ *   B1  The bootstrap commit is trusted: no revocation yet, historical = active, and its signed
  *       records and events carry active keys (`init`).
+ *   Nothing is assumed about the care operators take. They may sign a policy that enrols a key the
+ *   adversary holds, and an approval they signed with care can be replayed after a key it enrols
+ *   has leaked. So no check says that a leaked key stays out of the policy: see the two
+ *   `Limit_ReplayedApproval...` runs.
  *
  * NOT MODELLED (no check in this file says anything about these)
  *   - `BreakGlassWaiver` and Operator-attested obligations (RFC 1 §2.2(4)): in this model the only
  *     ways to satisfy an owed gate are live re-execution and a verifier receipt.
  *   - CI `--allow-policy-change` behind CODEOWNERS.
+ *   - Force-pushes and any other way to move `main` without `verify` (P1).
+ *   - More than one repository. No signature names a repository, so one made for another repository
+ *     with the same contents would count here too. The model cannot show that.
  *   - `Mode::Audit`: every gate here is `Enforce`. Negative controls and soak.
  *   - `DemoteToAdvisory`, and the ranks `HostSession` and `TrustedVerifier` in curation: a record
  *     or event is either signed by an unrevoked historical operator key or it is untrusted.
@@ -126,9 +133,14 @@ one sig Bootstrap extends Commit {}
 // The target branch.
 one sig Main { var tip: one Commit }
 
-// Deliberately unconstrained over time. Leaks are permanent in reality; histories in which the
-// adversary forgets a key are allowed too, because no check needs to exclude them.
+// Any key may leak at any step.
 one sig Adversary { var keys: set Key }
+
+// The adversary forgets nothing. Without this, a key could leak, sign a file, be forgotten in the
+// step that enrols it, and pass for a key that never leaked while it was active.
+fact LeaksArePermanent {
+  always Adversary.keys in Adversary.keys'
+}
 
 // Ground truth of hermetic execution.
 one sig Sandbox { passes: GateSpec -> Commit }
@@ -265,26 +277,14 @@ pred isVerified[r: Record, c: Commit] {
 // 6. Transitions: anyone submits any commit they can author, `verify` decides
 // ============================================================================
 
+// What anyone, the adversary included, can put in front of `verify` right now.
 pred authorable[c: Commit] {
   all a: c.ledger + c.policyApproval + c.compactionApproval |
     some a.signer implies (a in HonestlySigned or a.signer in Adversary.keys)
 }
 
-// D1.
-pred diligentApproval[c: Commit] {
-  all a: c.policyApproval & HonestlySigned |
-    no ((a.toPolicy.operatorKeys - a.fromPolicy.operatorKeys)
-      + (a.toPolicy.verifierKeys - a.fromPolicy.verifierKeys)) & Adversary.keys
-}
-
-// What anyone, the adversary included, can put in front of `verify` right now.
-pred submittable[c: Commit] {
-  authorable[c]
-  diligentApproval[c]
-}
-
 pred mergePr[c: Commit] {
-  submittable[c]
+  authorable[c]
   verify[Main.tip, c]
   Main.tip' = c
 }
@@ -309,21 +309,16 @@ fact Traces {
 // No active operator key of the tip is in the adversary's hands.
 pred operatorKeysClean { no Main.tip.policy.operatorKeys & Adversary.keys }
 pred verifierKeysClean { no Main.tip.policy.verifierKeys & Adversary.keys }
-pred noLeakNow { Adversary.keys' in Adversary.keys }
 
 // Policy changes an honest operator signed, as edges between policy contents.
 fun honestlyApproved: Policy -> Policy {
   { p, q: Policy | some a: PolicyApproval & HonestlySigned | a.fromPolicy = p and a.toPolicy = q }
 }
 
-// A key the adversary holds never becomes an active operator or verifier key by way of a merge:
-// if the active keys are out of its hands and nothing leaks in this step, they still are after it.
-// By induction this holds from any clean moment on: from bootstrap, or from the merge that
-// revokes or rotates out a leaked key. And for as long as no active operator key is leaked, the
-// policy of `main` only walks edges that an honest operator signed.
-assert NoMultiPrTrustRootOrPolicyTakeover {
-  always ((operatorKeysClean and noLeakNow) implies after operatorKeysClean)
-  always ((operatorKeysClean and verifierKeysClean and noLeakNow) implies after verifierKeysClean)
+// For as long as no active operator key is leaked, the policy of `main` (its keys included) only
+// walks edges that an honest operator signed, however many PRs the adversary submits. It may walk
+// an old edge again: an approval is not used up by a merge, see `Limit_ReplayedApproval...`.
+assert PolicyWalksOnlyHonestlyApprovedEdges {
   all p: Policy | always ((p = Main.tip.policy and always operatorKeysClean) implies
     always Main.tip.policy in p.*honestlyApproved)
 }
@@ -337,6 +332,7 @@ assert TargetTipNeverDivergesFromAncestry {
 
 // A ledger file that was ever on `main` stays there byte for byte, unless an honest operator
 // signed a compaction that removes it, for as long as the adversary holds no active operator key.
+// The compaction may be an old one, see `Limit_CompactionApprovalIsReplayable`.
 assert PlaneAGrowOnlyWithoutOperatorCompaction {
   always all f: Main.tip.ledger | (always operatorKeysClean) implies
     always (f in Main.tip.ledger or
@@ -372,14 +368,24 @@ assert SingleMountedClosureEnforcesEveryMountedEdit {
 }
 
 // Nothing under a prohibited gate changes while that gate is in the policy, the merge that
-// removes the gate included.
+// removes the gate included. Whoever holds which key does not matter.
 assert ProhibitedGateFreezesItsClosure {
   always all g: Main.tip.policy.gates & ProhibitedGate, p: g.mounts, c: Main.tip |
     g not in Main.tip.policy.gates releases Main.tip.tree[p] = c.tree[p]
 }
 
-// From the merge that revokes key k onwards, whoever holds k: no policy change and no removal
-// lands on k's signature, and no new record or event signed by k lands.
+// The bootstrap closure of a prohibited gate changes only after the gate was taken out of the
+// policy by honestly signed policy changes, if the adversary never held an active operator key
+// until then.
+assert ProhibitedClosureChangesOnlyAfterHonestRemoval {
+  all g: Bootstrap.policy.gates & ProhibitedGate, p: g.mounts | always (
+    (historically operatorKeysClean and Main.tip.tree[p] != Bootstrap.tree[p]) implies
+      once (g not in Main.tip.policy.gates and Main.tip.policy in Bootstrap.policy.*honestlyApproved))
+}
+
+// After the merge that revokes key k, whoever holds k: no policy change and no removal lands on
+// k's signature, and no new record or event signed by k lands. The revoking merge itself may
+// still carry them, see `Limit_RevokingMergeCarriesCompactionOfRevokedKey`.
 assert RevokedKeyAuthorisesNothing {
   all k: Key | always (k in Main.tip.policy.revokedOperatorKeys implies always
     (Main.tip'.policy = Main.tip.policy or Main.tip'.policyApproval.signer != k))
@@ -389,9 +395,9 @@ assert RevokedKeyAuthorisesNothing {
     k not in ((Record + CurationEvent) & (Main.tip'.ledger - Main.tip.ledger)).signer)
 }
 
-// From the same merge onwards, for what k signed before: nothing it signed is verified or
-// supports a verified record, and its events no longer retire or supersede a record signed by
-// an active key (what the leaked key retired is active again).
+// Once the revoking merge is on `main`, for what k signed at any time: nothing it signed is
+// verified or supports a verified record, and its events no longer retire or supersede a record
+// signed by an active key (what the leaked key retired is active again).
 assert RevokedKeyLosesItsPastAuthority {
   all k: Key, r: Record | always (k in Main.tip.policy.revokedOperatorKeys implies always {
     isVerified[r, Main.tip] implies k not in r.*deps.signer
@@ -400,9 +406,9 @@ assert RevokedKeyLosesItsPastAuthority {
   })
 }
 
-// Once a key is out of the active set for good, rotated out or never enrolled, it can sign
-// nothing new: records and events carrying it that are not on `main` never get there, and no
-// verified record rests on one.
+// Once a key is out of the active set for good, rotated out or never enrolled, it can sign nothing
+// new after that merge (see `Limit_RotatingMergeCarriesRecordOfRotatedOutKey`): records and events
+// carrying it that are not on `main` never get there, and no verified record rests on one.
 assert KeyOutsideActiveSetSignsNothingNew {
   all f: Record + CurationEvent | always (
     (some f.signer and f not in Main.tip.ledger and always f.signer not in Main.tip.policy.operatorKeys)
@@ -412,9 +418,9 @@ assert KeyOutsideActiveSetSignsNothingNew {
       implies always not isVerified[r, Main.tip])
 }
 
-// A signed Retire or Supersede that lands takes effect at once and for good: until its key is
-// revoked or the event is compacted away, the target is shown to no run and no record that
-// rests on it is verified.
+// A signed Retire or Supersede that lands takes effect at once: until its key is revoked or the
+// event is compacted away, the target is shown to no run and no record that rests on it is
+// verified. After a compaction the record can come back, see `Limit_RetiredRecord...`.
 assert SignedCurationTakesEffect {
   all e: CurationEvent, r: *deps.(e.target), u: RunId | always (
     (e not in Main.tip.ledger and some e.signer and e.op in Retire + Supersede) implies always (
@@ -423,26 +429,28 @@ assert SignedCurationTakesEffect {
 }
 
 // Scopes. Five commits allow four merges, and five steps are enough to reach each of the five
-// tips, because keys can leak in the same step as a merge. Where an assert says nothing about
-// gates, or nothing about ledger files, one atom of that kind is enough: gates and ledger files
-// only give `verify` more reasons to refuse.
-check NoMultiPrTrustRootOrPolicyTakeover for 4 but 5 Commit, 1 GateSpec, 1 Receipt, 1 WorkspacePath, 1 Digest, 1 RunId, 1 LedgerFile, 5 steps expect 0
-check TargetTipNeverDivergesFromAncestry for 4 but 5 Commit, 5 steps expect 0
-check PlaneAGrowOnlyWithoutOperatorCompaction for 4 but 5 Commit, 1 GateSpec, 1 Receipt, 1 WorkspacePath, 1 Digest, 1 RunId, 5 steps expect 0
-check PrincipalOrderedCurationAndPerRunAck for 4 but 5 Commit, 1 GateSpec, 1 Receipt, 1 WorkspacePath, 1 Digest, 2 RunId, 5 Artifact, 3 LedgerFile, 2 PolicyApproval, 1 CompactionApproval, 5 steps expect 0
-check HereditaryStandingIsHonest for 4 but 5 Commit, 1 GateSpec, 1 Receipt, 1 WorkspacePath, 1 Digest, 2 RunId, 5 Artifact, 3 LedgerFile, 2 PolicyApproval, 1 CompactionApproval, 5 steps expect 0
-check SingleMountedClosureEnforcesEveryMountedEdit for 4 but 5 Commit, 2 GateSpec, 2 Receipt, 3 Digest, 1 RunId, 5 Artifact, 2 LedgerFile, 2 PolicyApproval, 1 CompactionApproval, 5 steps expect 0
-check ProhibitedGateFreezesItsClosure for 4 but 5 Commit, 2 GateSpec, 2 Receipt, 3 Digest, 1 RunId, 5 steps expect 0
-check RevokedKeyAuthorisesNothing for 4 but 5 Commit, 1 GateSpec, 1 Receipt, 1 WorkspacePath, 1 Digest, 1 RunId, 5 Artifact, 3 LedgerFile, 2 PolicyApproval, 1 CompactionApproval, 5 steps expect 0
-check RevokedKeyLosesItsPastAuthority for 4 but 5 Commit, 1 GateSpec, 1 Receipt, 1 WorkspacePath, 1 Digest, 1 RunId, 5 Artifact, 3 LedgerFile, 2 PolicyApproval, 1 CompactionApproval, 5 steps expect 0
-check KeyOutsideActiveSetSignsNothingNew for 4 but 5 Commit, 1 GateSpec, 1 Receipt, 1 WorkspacePath, 1 Digest, 1 RunId, 5 Artifact, 3 LedgerFile, 2 PolicyApproval, 1 CompactionApproval, 5 steps expect 0
-check SignedCurationTakesEffect for 4 but 5 Commit, 1 GateSpec, 1 Receipt, 1 WorkspacePath, 1 Digest, 1 RunId, 5 Artifact, 3 LedgerFile, 2 PolicyApproval, 1 CompactionApproval, 5 steps expect 0
+// tips, because keys can leak in the same step as a merge. Every check has room for a different
+// policy in each commit and for an approval of each of the four changes, so a key can be enrolled,
+// rotated out and revoked in one history. Asserts about records and curation keep one gate and one
+// receipt, and asserts about gates keep two ledger files. `verify` can accept a merge because of a
+// receipt, but what a receipt makes acceptable, a passing live run makes acceptable too, and those
+// asserts do not speak about gates.
+check PolicyWalksOnlyHonestlyApprovedEdges for 4 but 5 Commit, 5 Policy, 5 Key, 1 GateSpec, 1 Receipt, 1 WorkspacePath, 1 Digest, 1 RunId, 6 Artifact, 1 LedgerFile, 4 PolicyApproval, 1 CompactionApproval, 5 steps expect 0
+check TargetTipNeverDivergesFromAncestry for 4 but 5 Commit, 5 Policy, 5 steps expect 0
+check PlaneAGrowOnlyWithoutOperatorCompaction for 4 but 5 Commit, 5 Policy, 1 GateSpec, 1 Receipt, 1 WorkspacePath, 1 Digest, 1 RunId, 8 Artifact, 3 LedgerFile, 4 PolicyApproval, 2 CompactionApproval, 5 steps expect 0
+check PrincipalOrderedCurationAndPerRunAck for 4 but 5 Commit, 5 Policy, 1 GateSpec, 1 Receipt, 1 WorkspacePath, 1 Digest, 2 RunId, 8 Artifact, 3 LedgerFile, 4 PolicyApproval, 2 CompactionApproval, 5 steps expect 0
+check HereditaryStandingIsHonest for 4 but 5 Commit, 5 Policy, 1 GateSpec, 1 Receipt, 1 WorkspacePath, 1 Digest, 2 RunId, 8 Artifact, 3 LedgerFile, 4 PolicyApproval, 2 CompactionApproval, 5 steps expect 0
+check SingleMountedClosureEnforcesEveryMountedEdit for 4 but 5 Commit, 5 Policy, 2 GateSpec, 2 Receipt, 3 Digest, 1 RunId, 7 Artifact, 2 LedgerFile, 4 PolicyApproval, 1 CompactionApproval, 5 steps expect 0
+check ProhibitedGateFreezesItsClosure for 4 but 5 Commit, 5 Policy, 2 GateSpec, 2 Receipt, 3 Digest, 1 RunId, 7 Artifact, 2 LedgerFile, 4 PolicyApproval, 1 CompactionApproval, 5 steps expect 0
+check ProhibitedClosureChangesOnlyAfterHonestRemoval for 4 but 5 Commit, 5 Policy, 2 GateSpec, 2 Receipt, 3 Digest, 1 RunId, 7 Artifact, 2 LedgerFile, 4 PolicyApproval, 1 CompactionApproval, 5 steps expect 0
+check RevokedKeyAuthorisesNothing for 4 but 5 Commit, 5 Policy, 1 GateSpec, 1 Receipt, 1 WorkspacePath, 1 Digest, 1 RunId, 8 Artifact, 3 LedgerFile, 4 PolicyApproval, 2 CompactionApproval, 5 steps expect 0
+check RevokedKeyLosesItsPastAuthority for 4 but 5 Commit, 5 Policy, 1 GateSpec, 1 Receipt, 1 WorkspacePath, 1 Digest, 1 RunId, 8 Artifact, 3 LedgerFile, 4 PolicyApproval, 2 CompactionApproval, 5 steps expect 0
+check KeyOutsideActiveSetSignsNothingNew for 4 but 5 Commit, 5 Policy, 1 GateSpec, 1 Receipt, 1 WorkspacePath, 1 Digest, 1 RunId, 8 Artifact, 3 LedgerFile, 4 PolicyApproval, 2 CompactionApproval, 5 steps expect 0
+check SignedCurationTakesEffect for 4 but 5 Commit, 5 Policy, 1 GateSpec, 1 Receipt, 1 WorkspacePath, 1 Digest, 1 RunId, 8 Artifact, 3 LedgerFile, 4 PolicyApproval, 2 CompactionApproval, 5 steps expect 0
 
 // ============================================================================
 // 8. Reachability: the honest workflows work
 // ============================================================================
-
-pred leaksArePermanent { always Adversary.keys in Adversary.keys' }
 
 // Two PRs without any signature: a mounted edit whose gate is re-run, then a merge commit with
 // two parents that adds an unsigned record.
@@ -459,7 +467,6 @@ run HappyPath_KeylessMultiPrHermeticMerge {
 // The operator rotates k1 out for k2 without revoking k1, k1 then leaks, and an unsigned Retire
 // lands. The record k1 signed stays active and verified.
 run HappyPath_KeyRotationPreservesPriorEpochHumanAttestedRecord {
-  leaksArePermanent
   some disj k1, k2: Key, r: Record & Bootstrap.ledger & HonestlySigned, e: CurationEvent & target.r {
     Bootstrap.policy.operatorKeys = k1 and r.signer = k1 and no e.signer and e.op = Retire
     no Adversary.keys & (k1 + k2)
@@ -471,7 +478,6 @@ run HappyPath_KeyRotationPreservesPriorEpochHumanAttestedRecord {
 // kBad leaks while active, the adversary uses it to retire a record signed by kGood, and
 // the operator revokes kBad with kGood. The record is active again, and kBad stays out.
 run HappyPath_ExplicitRevocationRecoversFromCompromise {
-  leaksArePermanent
   some disj kBad, kGood: Key, r: Record & Bootstrap.ledger, e: CurationEvent - HonestlySigned, c: Commit {
     Bootstrap.policy.operatorKeys = kBad + kGood and r.signer = kGood and e.signer = kBad and e.target = r
     no Adversary.keys & (kBad + kGood)
@@ -507,7 +513,7 @@ run HappyPath_SignedCurationThenCompaction {
 
 // c can be submitted now, and the named guard is the only reason why it does not merge.
 pred refused[c: Commit] {
-  submittable[c]
+  authorable[c]
   not verify[Main.tip, c]
   Main.tip' = Main.tip
 }
@@ -567,14 +573,13 @@ run Attack_StaleSiblingBranch {
 // A9. One PR deletes a record, another replaces it by a different file.
 run Attack_LedgerFileDeletedOrReplaced {
   some disj c1, c2: Commit - Bootstrap, r, r2: Record {
-    c1.ledger = Bootstrap.ledger - r and c2.ledger = Bootstrap.ledger - r + r2 and r2 not in Bootstrap.ledger
+    r in Bootstrap.ledger and c1.ledger = Bootstrap.ledger - r and c2.ledger = Bootstrap.ledger - r + r2 and r2 not in Bootstrap.ledger
     eventually (refusedOnlyByPlaneA[c1] and refusedOnlyByPlaneA[c2])
   }
 } for 4 but 5 Commit, 6 Artifact, 10 steps expect 1
 
 // After an honest rotation the old key leaks. The adversary signs a new record and a new Retire.
 run Attack_RotatedOutKeySignsNewRecordAndRetire {
-  leaksArePermanent
   some k: Bootstrap.policy.operatorKeys, r: Record - HonestlySigned, e: CurationEvent - HonestlySigned, disj c1, c2: Commit {
     k not in Adversary.keys and r.signer = k and e.signer = k and e.op = Retire
     eventually (k in Adversary.keys - Main.tip.policy.operatorKeys - Main.tip.policy.revokedOperatorKeys
@@ -585,7 +590,6 @@ run Attack_RotatedOutKeySignsNewRecordAndRetire {
 
 // A revoked key tries a policy change, a compaction and a new record.
 run Attack_RevokedKeySignsPolicyCompactionAndRecord {
-  leaksArePermanent
   some k: Bootstrap.policy.operatorKeys, disj c1, c2, c3: Commit {
     k not in Adversary.keys
     eventually (k in Adversary.keys & Main.tip.policy.revokedOperatorKeys
@@ -638,13 +642,44 @@ run Attack_UnsignedCurationAndForeignAckLandWithoutEffect {
 // 10. Limits: behaviour the design allows, kept here so that nobody reads more into section 7
 // ============================================================================
 
-// A leaked active operator key is full authority: the adversary locks every honest key out.
+// A leaked active operator key is full authority over the policy.
 run Limit_LeakedActiveKeyTakesOver {
-  leaksArePermanent
   no Bootstrap.policy.operatorKeys & Adversary.keys
   eventually (some Main.tip.policy.operatorKeys and Main.tip.policy.operatorKeys in Adversary.keys
     and some Main.tip.policyApproval - HonestlySigned
     and Main.tip.policy not in Bootstrap.policy.*honestlyApproved)
+} for 4 but 5 Commit, 6 Artifact, 10 steps expect 1
+
+// It is also permanent. The thief of k1 revokes the honest k2. The change that k2 then signs to
+// take the repository back is refused, and no later merge can lift the revocation. `tally` has no
+// way back, only the platform's override.
+run Limit_ThiefRevokesTheHonestKeys {
+  some disj k1, k2: Key, c: Commit {
+    Bootstrap.policy.operatorKeys = k1 + k2 and no Adversary.keys & (k1 + k2) and always k2 not in Adversary.keys
+    eventually (k2 in Main.tip.policy.revokedOperatorKeys and Main.tip.policy.operatorKeys = k1 and k1 in Adversary.keys
+      and c.policyApproval.signer = k2 and k1 in c.policy.revokedOperatorKeys and approvalMatches[c] and refusedOnlyByPlaneB[c])
+  }
+} for 4 but 5 Commit, 6 Artifact, 10 steps expect 1
+
+// The guards of a merge take the signer from base. So the PR that revokes the leaked key k can
+// carry a compaction that the thief signed with k.
+run Limit_RevokingMergeCarriesCompactionOfRevokedKey {
+  some k: Bootstrap.policy.operatorKeys, c: Commit {
+    k not in Adversary.keys and c.policyApproval in HonestlySigned
+    c.compactionApproval.signer = k and c.compactionApproval not in HonestlySigned
+    eventually (k in Adversary.keys and k in Main.tip.policy.operatorKeys and k in c.policy.revokedOperatorKeys
+      and some Main.tip.ledger - c.ledger and mergePr[c])
+  }
+} for 4 but 5 Commit, 6 Artifact, 10 steps expect 1
+
+// The PR that rotates the leaked key k out without revoking it can carry a new record that the
+// thief signed with k, and that record stays verified.
+run Limit_RotatingMergeCarriesRecordOfRotatedOutKey {
+  some k: Bootstrap.policy.operatorKeys, c: Commit, r: Record - HonestlySigned {
+    k not in Adversary.keys and r.signer = k and c.policyApproval in HonestlySigned
+    eventually (k in Adversary.keys and k in Main.tip.policy.operatorKeys and k not in c.policy.operatorKeys
+      and r in c.ledger - Main.tip.ledger and mergePr[c] and after isVerified[r, Main.tip])
+  }
 } for 4 but 5 Commit, 6 Artifact, 10 steps expect 1
 
 // Revoking a key drops its honest records to untrusted, so an unsigned event can retire them.
@@ -669,13 +704,49 @@ run Limit_ForgedAckHidesRecordFromAnotherRun {
     and eventually (isVerified[r, Main.tip] and not isShown[r, u, Main.tip])
 } for 4 but 5 Commit, 6 Artifact, 10 steps expect 1
 
-// A policy approval names two contents, not a point in history. After the operator signs the way
-// back from Q to P, the old approval of P to Q can be replayed without the operator.
-run Limit_PolicyApprovalIsReplayableAfterRevert {
+// Approvals bind contents, not a point in history. A verifier key k is enrolled while it is clean,
+// leaks, and is removed. Verifier keys have no revocation, so a replay of the approval that
+// enrolled k brings it back as soon as the policy has its old contents again. A forged receipt
+// then lets a failing mounted edit merge. No active operator key ever leaked, and the operators
+// made no mistake.
+run Limit_ReplayedApprovalReEnrolsLeakedVerifierKey {
+  always operatorKeysClean
+  some k: Key, disj c1, c2, c3, c4: Commit - Bootstrap, g: GateSpec, r: Receipt - HonestlySigned {
+    k in c1.policy.verifierKeys - Bootstrap.policy.verifierKeys - c2.policy.verifierKeys and r.signer = k
+    c3.policyApproval = c1.policyApproval and c1.policyApproval in HonestlySigned
+    eventually (Main.tip = c1 and k not in Adversary.keys and eventually (Main.tip = c2 and k in Adversary.keys
+      and eventually (Main.tip = c3 and g in c3.policy.gates and c3 in Sandbox.passes[g]
+        and c4 not in Sandbox.passes[g] and r in c4.ledger and receiptAccepted[r, g, c3, c4] and mergePr[c4])))
+  }
+} for 4 but 5 Commit, 6 Artifact, 10 steps expect 1
+
+// The same for an operator key k that was rotated out, back in and out again, and leaks only then.
+// Its revocation would have kept it out.
+run Limit_ReplayedApprovalReactivatesRotatedOutOperatorKey {
+  some k: Bootstrap.policy.operatorKeys, disj c1, c2, c3, c4: Commit - Bootstrap {
+    k in c2.policy.operatorKeys and k not in (c1 + c3).policy.operatorKeys + c3.policy.revokedOperatorKeys
+    c4.policyApproval = c2.policyApproval and c2.policyApproval in HonestlySigned
+    eventually (Main.tip = c1 and eventually (Main.tip = c2 and eventually (Main.tip = c3 and k not in Adversary.keys
+      and eventually (operatorKeysClean and k in Adversary.keys and mergePr[c4] and k in c4.policy.operatorKeys))))
+  }
+} for 4 but 5 Commit, 6 Artifact, 10 steps expect 1
+
+// A compaction approval can be replayed too, once the ledger has the same contents again.
+run Limit_CompactionApprovalIsReplayable {
   no Adversary.keys
   some disj c1, c2, c3: Commit - Bootstrap {
+    some Bootstrap.ledger - c1.ledger and c2.ledger = Bootstrap.ledger and c3.ledger = c1.ledger
+    c3.compactionApproval = c1.compactionApproval
     eventually (Main.tip = c1 and eventually (Main.tip = c2 and eventually Main.tip = c3))
-    c1.policy != Bootstrap.policy and c2.policy = Bootstrap.policy and c3.policy = c1.policy
-    c3.policyApproval = c1.policyApproval
+  }
+} for 4 but 5 Commit, 6 Artifact, 10 steps expect 1
+
+// An honest Retire, then an honest compaction that drops the record and the Retire. Anyone can
+// then add the record again, without the Retire, and it is verified.
+run Limit_RetiredRecordReturnsAfterCompaction {
+  no Adversary.keys
+  some r: Record & Bootstrap.ledger & HonestlySigned, e: CurationEvent & HonestlySigned & target.r {
+    some r.signer and some e.signer and e.op = Retire
+    eventually (isRetired[r, Main.tip] and eventually (no (r + e) & Main.tip.ledger and eventually isVerified[r, Main.tip]))
   }
 } for 4 but 5 Commit, 6 Artifact, 10 steps expect 1

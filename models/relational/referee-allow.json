@@ -1,9 +1,5 @@
 [
   {
-    "id": "leaksArePermanent",
-    "reason": "Makes the witnesses realistic: a leaked key stays leaked. The checks also cover histories in which the adversary forgets a key, so assuming it there would only weaken them."
-  },
-  {
     "id": "refused",
     "reason": "Defines what the Attack_* witnesses show: the commit can be submitted now, `verify` says no, and `main` does not move. Nothing in it constrains a check."
   },

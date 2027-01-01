@@ -1,5 +1,7 @@
 # Decision brief: tally
 
+The world charter written from this brief was accepted by the owner on 1 January 2027; the brief itself has not been signed separately.
+
 Status: **draft, unsigned.** Sections 1, 2, 3 and 5 are the owner's to write. Until then they quote this repository's documents, which an agent wrote, or stand as open questions (`B1` to `B7`, at the end). Nothing here is the owner's answer.
 
 ## 1. The problem

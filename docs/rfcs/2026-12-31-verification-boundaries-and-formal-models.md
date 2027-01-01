@@ -65,7 +65,7 @@ Verification collapses into theater when two formal tools prove the exact same s
 
 Live in the repository at [`models/relational/TallyAdversary.als`](../../models/relational/TallyAdversary.als), run by [`models/relational/calibrate.py`](../../models/relational/calibrate.py).
 
-- **Scope (`bounded-model`):** `main` advances by merging submitted PRs. A submitted commit is arbitrary (tree, policy, ledger, parents) except that every signature on it was made by the honest holder, for whatever purpose, or by a key the adversary holds at that moment. Keys can leak at any step, also while they are active. Checks cover at most 5 commits and 5 steps, which is enough for every commit to become the tip once; the exact scopes are on the commands. Nothing here is a proof for unbounded histories.
+- **Scope (`bounded-model`):** `main` advances by merging submitted PRs. A submitted commit is arbitrary (tree, policy, ledger, parents) except that every signature on it was made by the honest holder, for whatever purpose, or by a key the adversary holds at that moment. Keys can leak at any step, also while they are active. Checks cover at most 5 commits and 5 steps, which is enough for every commit to become the tip once; the exact scopes are on the commands. Assertions 2, 3, 5, 7 and 10 were also run once with 10 steps, with the same result; 1 and 4 did not finish in 15 minutes there (4 holds at 7 steps), and there is no 10-step result for 6, 8, 9 and 11. Nothing here is a proof for unbounded histories.
 - **Assumptions:**
   - `H1` and `H4`: signatures are unforgeable without the key, and an honest CI verifier signs a passing outcome only after a passing run.
   - `H3`: a gate outcome depends only on the gate file and the mounted tree.
@@ -92,7 +92,7 @@ Live in the repository at [`models/relational/TallyAdversary.als`](../../models/
   - acknowledgements are unsigned, so a PR can hide a record from a run that never saw it;
   - a Plane-B approval can be replayed after the operator signed the way back to the old policy.
 - **Not modelled:** `BreakGlassWaiver` and Operator-attested obligations, `--allow-policy-change`, `Mode::Audit`, negative controls and soak, `DemoteToAdvisory`, the ranks `HostSession` and `TrustedVerifier` in curation (every record or event is either signed by an unrevoked historical operator key or untrusted), receipts as premises of a record, the anti-lockout guard `operator_keys(head) ≠ ∅` (a single-step check, planned in Lean theorem 9), divergent clones and ledger merges (planned in `SealCommit.tla`), and cyclic citations with the Kleene fixpoint (planned in `proofs/Kernel/Judgment.lean`, which does not exist yet).
-- **Calibration:** no mutants are committed. `calibrate.py` runs the tauten alloy-referee, which deletes and falsifies each clause itself and measures the minimal core of each assertion and conjunct. A dead clause needs a reason in `referee-allow.json`, a flag on an assertion needs one in `referee-flags.json`.
+- **Calibration:** no mutants are committed. `calibrate.py` runs the tauten alloy-referee, which deletes and falsifies each clause itself and measures the minimal core of each assertion and conjunct. Every dead clause or flag that is accepted has a reason in `referee-allow.json`. Two statements are equivalent, on traces, to the one guard they rest on: the first half of assertion 2 (ancestry) and assertion 7 (prohibited gates). They say that the guard holds at every merge, not more.
 
 ---
 

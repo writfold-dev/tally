@@ -48,7 +48,7 @@ Extracted via `cargo tauten proofs extract` (`split = "module"`) and mutation-ca
 Run with `python3 models/relational/calibrate.py --out <dir>` (Alloy from `$ALLOY` or `PATH`). [RFC 5 §4](../rfcs/2026-12-31-verification-boundaries-and-formal-models.md) lists what each command says, the assumptions, and what is not modelled.
 - **Checks (`UNSAT`, `expect 0`):** `NoMultiPrTrustRootOrPolicyTakeover`, `TargetTipNeverDivergesFromAncestry`, `PlaneAGrowOnlyWithoutOperatorCompaction`, `PrincipalOrderedCurationAndPerRunAck`, `HereditaryStandingIsHonest`, `SingleMountedClosureEnforcesEveryMountedEdit`, `ProhibitedGateFreezesItsClosure`, `RevokedKeyAuthorisesNothing`, `RevokedKeyLosesItsPastAuthority`, `KeyOutsideActiveSetSignsNothingNew`, `SignedCurationTakesEffect`.
 - **Runs (`SAT`, `expect 1`):** 5 `HappyPath_*` (the workflows are possible), 9 `Attack_*` (the attack is submitted and refused by the named guard, or lands without effect), 5 `Limit_*` (weak points the design has today).
-- **Calibration:** no mutants are committed. The tauten alloy-referee deletes and falsifies every clause of the model and reports the ones no check depends on. Accepted exceptions carry a reason in `models/relational/referee-allow.json` and `referee-flags.json`.
+- **Calibration:** no mutants are committed. The tauten alloy-referee deletes and falsifies every clause of the model and reports the ones no check depends on. Accepted exceptions carry a reason in `models/relational/referee-allow.json`.
 
 ---
 

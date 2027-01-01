@@ -7,9 +7,8 @@
 2. All three groups of `run` must be present: HappyPath_* (the workflows work), Attack_* (an
    attack is submitted and refused, or lands without effect) and Limit_* (known weak points).
 3. The alloy-referee of the tauten repository runs. It generates every mutant itself. A dead
-   clause fails the run unless `referee-allow.json` has a reason for it. A flag on an assert
-   fails the run unless `referee-flags.json` has a reason for it (the referee's own allow file
-   covers clauses only). An entry that no longer applies fails the run too.
+   clause, a flag on an assert or a predicate no check uses fails the run unless
+   `referee-allow.json` has a reason for it. An entry that no longer applies fails the run too.
 
 Alloy is $ALLOY or `alloy` on PATH. The referee is $ALLOY_REFEREE or
 ../tauten/tools/alloy-referee/referee.py next to the main checkout of this repository.
@@ -27,8 +26,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 MODEL = HERE / "TallyAdversary.als"
-ALLOW = HERE / "referee-allow.json"   # dead clauses, read by the referee
-FLAGS = HERE / "referee-flags.json"   # flags on asserts, read here
+ALLOW = HERE / "referee-allow.json"
 GROUPS = ("HappyPath_", "Attack_", "Limit_")
 
 
@@ -126,17 +124,8 @@ def main():
         [sys.executable, str(find_referee()), str(MODEL), "--out", str(referee_out), "--alloy", alloy,
          "--jobs", str(args.jobs), "--timeout", str(args.timeout), "--allow", str(ALLOW)],
         check=False).returncode
-    if code not in (0, 1):
-        fail(code, "the referee run is not complete")
-    report = json.loads((referee_out / "report.json").read_text(encoding="utf-8"))
-    findings = {re.sub(r" \(lines? [\d-]+\)", "", finding) for finding in report["findings"]}
-    accepted = {entry["finding"]: entry["reason"] for entry in json.loads(FLAGS.read_text(encoding="utf-8"))}
-    for finding in sorted(findings & accepted.keys()):
-        print(f"accepted {finding}\n         {accepted[finding]}")
-    left = [f"finding {f}" for f in sorted(findings - accepted.keys())]
-    left += [f"stale entry in {FLAGS.name}: {f}" for f in sorted(accepted.keys() - findings)]
-    if left:
-        fail(1, "\n  ".join(["the referee run has open findings:"] + left))
+    if code != 0:
+        fail(code if code in (1, 2, 3) else 2, f"the referee run is not clean, see {referee_out / 'report.md'}")
     print("calibrate: ok")
 
 

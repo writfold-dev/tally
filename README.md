@@ -98,6 +98,7 @@ tally verify origin/main..HEAD --exec --jsonl
 
 - [AGENTS.md](AGENTS.md) — Iron Laws, low-friction two-tier trust boundaries, advisory scale bands, zero-domain-nouns law, and 6-verifier gate discipline.
 - [RFC Registry](docs/rfcs/README.md) — The 5 accepted clean-slate RFCs governing Tally 1.0.
+- [Decision brief](docs/decision-brief.md) and [world charter](docs/world-charter.md) — Drafts awaiting the owner, with the [design inventory](docs/world-inventory.md) they cite, and the [family seam ledger](docs/family/seam-ledger.md).
 - [The Living Model](docs/model/README.md) — Physical substrates, multi-PR adversary transition system, 5 universal primitives, axioms (`M1–M3`, `W1–W8`), `T01–T33` completeness basis, and verification architecture.
 - [Executable Alloy 6 Adversary Model](models/relational/TallyAdversary.als) — Machine-checked temporal multi-PR adversary specification and non-vacuity mutants.
 

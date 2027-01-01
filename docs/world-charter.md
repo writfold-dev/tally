@@ -1,6 +1,6 @@
 # World charter: tally
 
-Status: draft. Sections 2 and 3 are provisional on D1.
+Status: accepted by the owner on 1 January 2027, as proposed (section 6).
 Brief: docs/decision-brief.md, **unsigned draft**
 Inventory: docs/world-inventory.md at 926b658, design only
 Code read: none. Nothing here was run. Citations as in the inventory.
@@ -62,7 +62,7 @@ From [the ledger](family/seam-ledger.md); also open: A16; A21 and C6.
 Statement: Whatever a program without an enrolled key does, and however keys rotate, a record is shown as attested only under an operator's signature, a check is shown as passed only for a run tally observed or a verifier signed, and an honest rotation lowers neither.
 Protects: T2, T3.
 Parameter: D2, F1, F2.
-Status: proposed
+Status: proposed (in force as proposed, provisional)
 Evidence today: none. Inventory G0, G1.
 Check to write: the actors' moves written out, each reaching its guard (method 4, invariant; Alloy).
 
@@ -70,7 +70,7 @@ Check to write: the actors' moves written out, each reaching its guard (method 4
 Statement: From a lost or a leaked key, operations open to the owner lead back to a project whose policy the owner alone can change, and no holder of a leaked key can prevent it.
 Protects: T3, T4.
 Parameter: D3, D4, F2.
-Status: proposed
+Status: proposed (in force as proposed, provisional)
 Evidence today: none. Inventory G0, G2.
 Check to write: an owner's operation always brings recovery nearer while the thief moves (method 4, enabled and decreasing; Alloy).
 
@@ -78,7 +78,7 @@ Check to write: an owner's operation always brings recovery nearer while the thi
 Statement: Each request and record haft and kerf send is one tally accepts, and each reply of tally, or its absence, is one they handle.
 Protects: T1, T5, T6.
 Parameter: D5, D6, D7.
-Status: proposed
+Status: proposed (in force as proposed, provisional)
 Evidence today: none. Inventory G4.
 Check to write: example files read by both sides (method 4, producer within consumer; tests).
 
@@ -90,7 +90,7 @@ O3: haft calls `tally hook PreToolUse`; tally takes a harness name there (ledger
 ## 3. Decisions
 
 ### 3a. Asked now
-Proposals are recommendations, none answered.
+Proposals are recommendations; the contested rows are not answered (section 6).
 
 | id | Question | Options | Proposed | Against the proposal | Answer |
 |---|---|---|---|---|---|
@@ -130,6 +130,18 @@ Earlier claims, not evidence: `models/relational/`, `docs/model/`, the `T01`-`T3
 ## 6. Acceptance record
 | id | Answer | The owner's words | Date | Where said |
 |---|---|---|---|---|
+| D1 | yes: section 1 is the world, as proposed | the quotation below | 1 January 2027 | in the working session |
+| 3b | not struck | the quotation below | 1 January 2027 | in the working session |
+
+Accepted by the owner on 1 January 2027, as proposed. The owner's words:
+
+> "for the charters mark them as accepted please and if I find anything missing while going through them I'll come back here to brainstorm"
+
+Every option marked as proposed is in force. The owner may reopen any row. A change to an accepted charter is an amendment proposed to the owner, never made by an agent.
+
+**Contested rows, left for the owner: D2, D3, D4, D5, D6 and D7.** A general acceptance does not answer a contested row; only the owner's answer by row id does. Until then each stays open, its proposed option is in force provisionally under the general acceptance, and a check written on it is marked `provisional`. One message can answer them all.
+
+The deferred rows (3c) stay deferred until their deciding events.
 
 ## 7. Amendment log
 | # | Date | What changed | Why (evidence) | Signed |

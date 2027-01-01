@@ -14,6 +14,7 @@ Read this file and the [RFC Registry](docs/rfcs/README.md) before modifying anyt
   1. Name a concrete domain-outcome workflow in `docs/basis/tasks.toml` (`T01–T33`, defined purely by domain input/output carriers without circularly naming CLI flags) that it moves from `FAIL` $\to$ `PASS` at $k \le 3$ under closures **C1–C5**;
   2. Pass the pure `tests/basis.rs` **14-command deletion irredundancy check**; and
   3. Carry a 1-to-1 tagged executable behavioral test in `tests/e2e_basis.rs` (`// basis: Txx`, enforced by `scripts/check_basis_e2e.py`) running the real `tally` binary.
+- **What the task table shows today:** it is an earlier claim under repair, not evidence, and a pass in it does not show that a command is needed. A proposal also names the task of the decision brief that it serves; the flow's objective checks will replace the table.
 - If `git`, `collet` (`seam`, `stride`, `reel`, `gauge`), `strop`, `duckdb`, `tauten`, `rg`/`fd`/`sd`/`xh`, or an external coding agent (`agy`, `claude`, `pi`, standalone harness, Go shims) already composes to solve the workflow in $k \le 3$, **refuse the feature**.
 
 ### Iron Law 2 — Anti-Over-Indexing, Zero Domain Nouns & Zero Harness Nouns in Ring 0
@@ -87,10 +88,10 @@ Every failure class has **one** authoritative verifier — **zero overlap betwee
 | :--- | :--- | :--- | :--- |
 | **1** | **Tauten v2.11 (`cargo tauten check`)** | Ring purity (`effects = []`), workspace-wide zero `"net"`, timeless `verify` zero-`Clock` port purity, inward DAG, startup capabilities, `tauten-persisted.lock`, `#[tauten::must_finish]`, `#[tauten::refined]`, `[structure]` ceilings | Zero ratchets/baselines + `tests/tauten-planted/` must trigger every planted rule ID |
 | **2** | **Lean 4 (`proofs/`, Charon/Aeneas + `Tauten.Calibrate`)** | Unbounded deductive functional proofs of **14 substantive theorems** across the 5 Ring-0 Rust calculi (`verify_soundness_and_ancestry_plane_guards`, `unauthenticated_adversary_cannot_weaken_policy_or_forge_verify`, `kleene_fixpoint_unique_and_order_independent`, `hereditary_verified_standing_and_principal_curation_guard`, `slice_pin_intact_on_disjoint_edit_and_same_path_move_only`, `direct_witness_interval_containment_and_monotone_cut`, `packet_budget_dominance_and_per_run_liveness`, `allowlist_box_plan_ro_git_pointer_and_outbox_non_escalation`, etc.) | Zero `sorry`/`native_decide`/`bv_decide`; axioms $\subseteq \{\text{propext}, \text{Classical.choice}, \text{Quot.sound}\}$; `CALIBRATE_SUMMARY ... failures=0` in **`< 2 min`** |
-| **3** | **Alloy 6 (`models/relational/TallyAdversary.als`)** | Temporal **multi-PR adversary state-machine & cross-clone relational counterexample search**: `is_ancestor(base, head)`, built-in `Operator(base)` Plane-B protection across $N$ sequential PRs, Plane-A monotonicity, principal-ordered curation, per-run `AckStale`, and single-mounted-set $M$ receipt soundness | Every `check ... expect 0` holds, every `HappyPath_*` `run` is SAT (`expect 1`), and every `Mutant_*` produces a counterexample (`expect 1`) |
+| **3** | **Alloy 6 (`models/relational/TallyAdversary.als`)** | **Earlier claim under repair, not evidence; the flow's objective checks will replace it.** Temporal **multi-PR adversary state-machine & cross-clone relational counterexample search**: `is_ancestor(base, head)`, built-in `Operator(base)` Plane-B protection across $N$ sequential PRs, Plane-A monotonicity, principal-ordered curation, per-run `AckStale`, and single-mounted-set $M$ receipt soundness | Every `check ... expect 0` holds, every `HappyPath_*` `run` is SAT (`expect 1`), and every `Mutant_*` produces a counterexample (`expect 1`) |
 | **4** | **TLA+ / TLC (`models/protocols/*.tla`)** | Cross-process OS concurrency & power-loss crash interleavings: `OverlayIndex.tla` (16-worktree `HEAD:.tally` tree-SHA RO SQLite snapshots + atomic `rename` + local `gc`, zero `CURRENT` pointer) and `SealCommit.tla` (`O_NOFOLLOW` `$TALLY_OUTBOX` drain + `flock`/CAS `seal` + commit trailers/`.tally/blobs/` + Plane-A merge) | Passing `.cfg` reaches 0 errors **and** every `models/protocols/mutants/*.cfg` fails on its `\* expect:` invariant |
 | **5** | **Surgical `#[cfg(kani)]` + `cargo fuzz` + Crash Fakes** | Bit-precise safety of Ring 1–3 boundary parsers (`schema.toml`, Markdown + `⟦cite …⟧`, `<= 16 KiB` `RunEvent`/`LedgerEvent`/`OutboxEntry`, UTF-8 4-way `SlicePin`, `-U0` diff hunks, detached Ed25519/`SSHSIG` envelopes, JSONL codecs) + `MemFs::explore_cuts` crash conformance | Zero panics/UB + shared conformance suite passes on both fault-injecting `MemFs` and `RealFs` |
-| **6** | **Executable Basis & Behavioral E2E Gate (`tests/basis.rs` + `tests/e2e_basis.rs`)** | Domain-outcome workflow completeness across `T01–T33` at $k \le 3$ (Collet C1–C5), 14-command deletion irredundancy, **and** 1-to-1 E2E behavioral execution of the real `tally` binary | Pure `effects = []` BFS + `check_basis_e2e.py` 1-to-1 behavioral E2E pass (`33/33`) |
+| **6** | **Executable Basis & Behavioral E2E Gate (`tests/basis.rs` + `tests/e2e_basis.rs`)** | **The task table is an earlier claim under repair, not evidence; the flow's objective checks will replace it.** Domain-outcome workflow completeness across `T01–T33` at $k \le 3$ (Collet C1–C5), 14-command deletion irredundancy, **and** 1-to-1 E2E behavioral execution of the real `tally` binary | Pure `effects = []` BFS + `check_basis_e2e.py` 1-to-1 behavioral E2E pass (`33/33`) |
 
 ### Writing Charon/Aeneas-Clean Ring 0 Rust
 - Never shadow kernel module names (`tri_account`, `witness`, `judgment`, `admission`, `packet_provenance`) or Lean keywords (`given`, `match`, `end`, `where`) with local variables or parameters.
@@ -102,7 +103,22 @@ Every failure class has **one** authoritative verifier — **zero overlap betwee
 
 ## 4. Workflow & The Survival Rule
 
-- **Spec + Model $\to$ Proof $\to$ Code:** Every behavioral change updates its RFC/model contract first, verifies multi-PR/protocol changes in Alloy (`TallyAdversary.als`) or TLC when applicable, proves Ring-0 decisions in Lean 4 + `Audit.lean` calibration, and then wires Ring 1–4 code and tests tagged with axiom and task IDs (`W1..W8`, `M1..M3`, `T01..T33`).
-- **The Survival Rule:** An artifact stays in the repo only if it is (1) a machine-checked proof or formal model about the shipped design, (2) a test guarding user-visible behavior or `T01–T33` basis completeness, or (3) a counterexample mutant that calibrates a check. No committed logs, scratch dumps, or manual evidence ledgers.
+- **Flow $\to$ Spec $\to$ Proof $\to$ Code:** Every behavioral change starts at the step that the project flow (below) gives it, updates its RFC contract first, names the brief task it serves and the charter objectives it touches, checks protocol changes in TLC when applicable, proves Ring-0 decisions in Lean 4 + `Audit.lean` calibration, and then wires Ring 1–4 code and tests tagged with axiom and task IDs (`W1..W8`, `M1..M3`, `T01..T33`). `TallyAdversary.als`, its mutants and the `T01–T33` table are earlier claims under repair, not evidence.
+- **The Survival Rule:** An artifact stays in the repo only if it is (1) a machine-checked proof or formal model about the shipped design, (2) a test guarding user-visible behavior or `T01–T33` basis completeness, (3) a counterexample mutant that calibrates a check, or (4) a document the owner signs: the decision brief, the world charter, and accepted RFCs, with the family seam ledger (drafts of these stay while they await the owner). The design inventory is a dated snapshot and is not maintained. No committed logs, scratch dumps, or manual evidence ledgers.
 - **Zero-Leftover Decommissioning:** Evolve in place; never leave `_v2` modules, deprecated aliases, or dead diagnostic codes behind. Delete superseded artifacts in the same PR.
 - **Containerized Gates:** Once M1 container images land, run `test`, `proofs`, `model` (Alloy 6 + TLC), and `e2e` inside pinned BuildKit images rather than relying on host toolchains.
+
+### The Project Flow
+
+`tally` follows the flow of the tauten repository, from "why build it" to proved code and back. The method and its skills live there, under `skills/`: `project-flow`, `world-charter`, `objective-check`, `rust-architecture`, and `second-opinion` (on `main`; not in a release yet). `skills/project-flow` says which step a piece of work is at: read it before new work.
+
+| Document | Where | Status |
+| :--- | :--- | :--- |
+| Decision brief | [docs/decision-brief.md](docs/decision-brief.md) | Draft, awaiting the owner |
+| Inventory | [docs/world-inventory.md](docs/world-inventory.md) | Snapshot of the design at `926b658`; not maintained |
+| World charter | [docs/world-charter.md](docs/world-charter.md) | Draft, awaiting the owner |
+| Seam ledger | [docs/family/seam-ledger.md](docs/family/seam-ledger.md) | Shared by tally, haft and kerf |
+
+- **Never** record a proposal as the owner's answer.
+- **Never** accept an RFC.
+- **Never** remove a feature on your own.

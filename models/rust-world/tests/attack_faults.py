@@ -33,6 +33,8 @@ FAULTS = [
  ("record: a kill leaves half a record under its final name", W,
   '            st.tmp_debris.insert(format!(".tmp-crash-{seq}"));\n',
   '            st.tmp_debris.insert(format!(".tmp-crash-{seq}"));\n            st.records.insert(format!("{seq:064}.json"), String::from("{\\"schema\\":\\"tal"));\n'),
+ ("read: unfinished .tmp- files are not skipped (double)", W, "            if fname.starts_with(\".tmp-\") {\n", "            if false {\n"),
+ ("read: unfinished .tmp- files are not skipped (real reader)", F, "            if name.starts_with(\".tmp-\") || !is_json {\n", "            if !is_json {\n"),
  ("record: a refutation is never stored", W,
   "            } => self.apply_append_refutation(machine, target_idx, summary, fault),\n", "            } => {\n                let _ = (machine, target_idx, summary);\n            }\n"),
  ("handover: a fresh clone has no records", W, "            records: origin.records.clone(),\n", "            records: BTreeMap::new(),\n"),

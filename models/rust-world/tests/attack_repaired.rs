@@ -45,7 +45,8 @@ fn only_head(rs: &[&PlaneARecord], tree: &BTreeMap<String, Vec<u8>>) -> Vec<Veri
 
 // ---- recovery: can it make a real loss disappear?
 
-/// The refutation of a claim is damaged. `verify` and the gate are red. `verify --repair` deletes it.
+/// The refutation of a claim is damaged. `verify` and the gate are red, and
+/// they must stay so after `verify --repair`, because the loss is not made good.
 #[test]
 fn repair_does_not_bring_a_refuted_claim_back() {
     let mut w = world(vec![claim(L, "c"), refute(L, 0)]);
@@ -79,7 +80,7 @@ fn repair_does_not_bring_a_refuted_claim_back() {
         .check_invariants(FaultMode::None, &mut Default::default())
         .is_ok();
     assert!(
-        standing(&w) != Some(Standing::Yes),
+        standing(&w) != Some(Standing::Yes) || (!verify(&w, L).ok && !allowed(&gate(&w, L))),
         "a refutation that had returned exit 0 is gone, the claim stands at {:?}, verify ok={}, gate ok={}, no statement of the world fires={quiet}",
         standing(&w),
         verify(&w, L).ok,

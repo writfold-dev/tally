@@ -17,7 +17,7 @@ action_steps = 1
 [checks.O1_AcyclicAndVerifyHonest]
 protected_pred = "some World.verified"
 outside_move = "some r: Record | OutsideTamperRecord[r] or OutsideDropRecord[r]"
-mechanism_preds = ["AppendRecord", "VerifyRange"]
+mechanism_preds = ["AppendRecord", "VerifyRange", "RepairRecord"]
 
 [checks.O2_GateAdmissionSound]
 protected_pred = "some World.admitted"
@@ -42,6 +42,12 @@ ground_kind = "check"
 ground_name = "O1_AcyclicAndVerifyHonest"
 
 [[charter]]
+id = "RepairRecord"
+kind = "clause"
+ground_kind = "check"
+ground_name = "O1_AcyclicAndVerifyHonest"
+
+[[charter]]
 id = "RunGate"
 kind = "clause"
 ground_kind = "check"
@@ -58,3 +64,122 @@ id = "PublishRunClosed"
 kind = "clause"
 ground_kind = "check"
 ground_name = "O3_RunMergeDeterministic"
+
+[[seam]]
+name = "Record.kind"
+in_model = true
+in_design = true
+supplier = "tool"
+code_ref = "models/rust-world/src/model.rs:1"
+
+[[seam]]
+name = "Record.parents"
+in_model = true
+in_design = true
+supplier = "tool"
+code_ref = "models/rust-world/src/model.rs:1"
+
+[[seam]]
+name = "Record.supersedes"
+in_model = true
+in_design = true
+supplier = "tool"
+code_ref = "models/rust-world/src/model.rs:1"
+
+[[seam]]
+name = "Record.pinPath"
+in_model = true
+in_design = true
+supplier = "tool"
+code_ref = "models/rust-world/src/model.rs:1"
+
+[[seam]]
+name = "Record.pinHash"
+in_model = true
+in_design = true
+supplier = "tool"
+code_ref = "models/rust-world/src/model.rs:1"
+
+[[seam]]
+name = "Gate.mount"
+in_model = true
+in_design = true
+supplier = "environment"
+
+[[seam]]
+name = "World.base"
+in_model = true
+in_design = true
+supplier = "environment"
+
+[[seam]]
+name = "World.baseGates"
+in_model = true
+in_design = true
+supplier = "environment"
+
+[[seam]]
+name = "World.head"
+in_model = true
+in_design = true
+supplier = "tool"
+code_ref = "models/rust-world/src/mem_world.rs:1"
+
+[[seam]]
+name = "World.headGates"
+in_model = true
+in_design = true
+supplier = "environment"
+
+[[seam]]
+name = "World.tampered"
+in_model = true
+in_design = true
+supplier = "environment"
+
+[[seam]]
+name = "World.live"
+in_model = true
+in_design = true
+supplier = "environment"
+
+[[seam]]
+name = "World.moved"
+in_model = true
+in_design = true
+supplier = "environment"
+
+[[seam]]
+name = "World.receipt"
+in_model = true
+in_design = true
+supplier = "tool"
+code_ref = "models/rust-world/src/model.rs:1"
+
+[[seam]]
+name = "World.negCtrlRefused"
+in_model = true
+in_design = true
+supplier = "tool"
+code_ref = "models/rust-world/src/model.rs:1"
+
+[[seam]]
+name = "World.verified"
+in_model = true
+in_design = true
+supplier = "tool"
+code_ref = "models/rust-world/src/model.rs:1"
+
+[[seam]]
+name = "World.admitted"
+in_model = true
+in_design = true
+supplier = "tool"
+code_ref = "models/rust-world/src/model.rs:1"
+
+[[seam]]
+name = "World.closedHead"
+in_model = true
+in_design = true
+supplier = "tool"
+code_ref = "models/rust-world/src/model.rs:1"

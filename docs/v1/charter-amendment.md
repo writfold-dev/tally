@@ -64,7 +64,7 @@ Proposed brief: [docs/v1/decision-brief.md](decision-brief.md).
 | `stale` | Observes | **kept** | Evaluates 4-way `SlicePin` staleness and emits `collet.loc.v1`. |
 | `gate status` | Observes | **kept** | Part of `gate` (`check \| run \| status`). |
 | `gate run` | Both | **kept** | Part of `gate`; writes verified gate evidence to `plane_a_records`. |
-| `verify` | Observes | **changed** | Honest `verify_range` over raw records & live tree bytes (no Plane-B key epochs). |
+| `verify` | Observes | **changed** | Honest `verify_range` over all commits in `base..head` and live tree bytes, plus `--repair` to restore damaged records from Git or clean uncommitted corrupt files / `.tmp-*` debris. |
 | `packet` | Observes | **kept** | Deterministic byte-bounded handover projection (`tally.packet.v1`). |
 | `hook` | Both | **dropped** | Machine-local hook/telemetry/trace/alert stores dropped for ephemeral machine continuity. |
 | `init` | *(added in v1)* | **added** | Initializes `.tally/records` cleanly and idempotently. |

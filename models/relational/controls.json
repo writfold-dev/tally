@@ -249,7 +249,6 @@
   "no_statement": {},
   "first_ask": {},
   "beyond_the_checks": {
-    "Limit_ForgedPolicyThroughReactivatedKeyFromTheStart": "The same attack from where the checks start is Limit_ForgedPolicyThroughReactivatedKey.",
     "Limit_ReplayedApprovalReEnrolsLeakedVerifierKey": "Three of its merges only build the past that the anchor may already have."
   }
 }

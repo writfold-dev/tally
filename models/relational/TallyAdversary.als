@@ -1162,23 +1162,10 @@ run Limit_ReplayedApprovalReactivatesRotatedOutOperatorKey {
   }
 } for 4 but 5 Commit, 6 Artifact, 10 steps expect 1
 
-// And then the thief uses it: a policy that no owner signed is on `main`. First the whole way from a
-// project where k was never rotated. Six commits and seven states: no check of this file reaches
-// that far by itself.
-run Limit_ForgedPolicyThroughReactivatedKeyFromTheStart {
-  some k: Bootstrap.policy.operatorKeys, disj c1, c2, c3, c4, c5: Commit - Bootstrap {
-    k in c2.policy.operatorKeys and k not in (c1 + c3).policy.operatorKeys + c3.policy.revokedOperatorKeys
-    c4.policyApproval = c2.policyApproval and c2.policyApproval in HonestlySigned
-    c5.policyApproval not in HonestlySigned and c5.policyApproval.signer = k and no OwnerOverride
-    eventually (Main.tip = c1 and eventually (Main.tip = c2 and eventually (Main.tip = c3 and k not in Adversary.keys
-      and eventually (operatorKeysClean and k in Adversary.keys and merges[c4]
-        and after eventually (merges[c5] and c5.policy != c4.policy)))))
-  }
-} for 4 but 6 Commit, 6 Policy, 6 Artifact, 7 steps expect 1
-
-// The same from where the checks can start: k is rotated out and leaked when the history begins. Two
-// merges are left, the one that brings k back and the one that uses it. The approval that brings k
-// back is honest and as old as one likes.
+// And then the thief uses it: a policy that no owner signed is on `main`. k is rotated out and leaked
+// when the history begins, which the trust anchor allows. Two merges are left, the one that brings k
+// back and the one that uses it. The approval that brings k back is honest and as old as one likes.
+// From a project where k was never rotated, the same needs 6 commits, more than the checks have.
 run Limit_ForgedPolicyThroughReactivatedKey {
   some k: Bootstrap.policy.(historicalOperatorKeys - operatorKeys), disj c1, c2: Commit - Bootstrap {
     c1.policyApproval in HonestlySigned and c2.policyApproval not in HonestlySigned

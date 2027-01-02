@@ -423,7 +423,7 @@ Material for the decision brief. All `[read]`.
 2. Evidence that the five failures happen: no incident, count or cost.
 3. Existing tools considered for the whole job (decision records, signed-attestation systems, CI rules with protected branches, sandboxed agents). Only internal mechanisms are compared.
 4. Why one tool holds ledger, sandbox, gate runner and commit sealer, rather than several.
-5. Relation to Writfold: the wording of the exclusions suggests a predecessor, and "standalone `writfold-dev` harness" appears (tRM:92), but what Tally replaces and what moves over is not said. Haft's RFC1 says more about this than Tally does.
+5. Relation to Writfold: the wording of the exclusions suggests a predecessor, and "standalone `writfold-dev` harness" appears (tRM:92), but what Tally replaces and what moves over is not said. Haft's RFC1 says more about this than Tally does. Answered since by the owner, 2 January 2027: tally replaces it, with no compatibility and no import ([brief](decision-brief.md), B6).
 6. What a small project can leave out: which parts work alone.
 7. Measures of success and a stop condition; cost of the ledger per month of use.
 8. Who the operator is in a one-person project, where agent and operator share a login.

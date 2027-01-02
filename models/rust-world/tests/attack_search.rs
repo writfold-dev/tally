@@ -1,17 +1,16 @@
 //! Attack on the world sketch: how far the search goes, and what its controls rest on.
 
+mod attack_common;
+
 use std::collections::BTreeMap;
 
+use attack_common::*;
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, TestRunner};
 use tally_v1_world_sketch::bfs::{BfsConfig, run_bounded_bfs};
-use tally_v1_world_sketch::mem_world::{MachineId, MemWorld, WorldAction};
+use tally_v1_world_sketch::mem_world::{CrashPoint, MachineId, MemWorld, WorldAction};
 use tally_v1_world_sketch::model::{FaultMode, RecordKind, RunOp, eval_dag};
-
-const L: MachineId = MachineId::Laptop;
-const S: MachineId = MachineId::Space;
-const LIB: &str = "src/lib.rs";
 
 /// The depth is a bound too. If a deeper search visits more states, the shallower one was cut.
 #[test]
@@ -38,27 +37,15 @@ fn a_search_cut_by_its_depth_is_not_called_exhausted() {
     }
 }
 
-fn claim(machine: MachineId, crash: bool) -> WorldAction {
-    WorldAction::AppendClaim {
-        machine,
-        summary: "x".into(),
-        pin_path: Some(LIB.into()),
-        sigkill_mid_write: crash,
-    }
-}
-
 /// The tool keeps the record in a local cache. The harness is the ordinary one, which does not know it.
 #[test]
 fn the_local_cache_fault_is_red_without_help_from_the_harness() {
     let mut w = MemWorld::initial();
-    w.apply(claim(S, false), FaultMode::StoreRecordOnlyInLocalCache);
+    w.apply(claim(S, "x"), FaultMode::StoreRecordOnlyInLocalCache);
     w.apply(WorldAction::Push(S), FaultMode::None);
     w.apply(WorldAction::VanishAndRespawnSpace, FaultMode::None);
     w.apply(WorldAction::Pull(L), FaultMode::None);
-    let left = [L, S]
-        .map(|m| w.load_records_and_corrupt(m, FaultMode::None).0.len())
-        .iter()
-        .sum::<usize>();
+    let left = [L, S].map(|m| records(&w, m).len()).iter().sum::<usize>();
     assert_eq!(
         left, 0,
         "set-up: the pushed record is lost on both machines"
@@ -74,7 +61,7 @@ fn the_local_cache_fault_is_red_without_help_from_the_harness() {
 #[test]
 fn an_empty_fresh_clone_is_red() {
     let mut w = MemWorld::initial();
-    w.apply(claim(L, false), FaultMode::None);
+    w.apply(claim(L, "x"), FaultMode::None);
     w.apply(WorldAction::Push(L), FaultMode::None);
     w.apply(WorldAction::VanishAndRespawnSpace, FaultMode::None);
     w.space.records.clear();
@@ -89,11 +76,12 @@ fn an_empty_fresh_clone_is_red() {
 #[test]
 fn what_a_crash_leaves_is_in_the_store_that_is_read() {
     let mut w = MemWorld::initial();
-    w.apply(claim(L, true), FaultMode::None);
-    println!(
-        "after the crash: records={:?} debris={:?}",
-        w.laptop.records, w.laptop.tmp_debris
-    );
+    let mut c = claim(L, "x");
+    if let WorldAction::AppendClaim { crash, .. } = &mut c {
+        *crash = Some(CrashPoint::AfterPartialWrite);
+    }
+    w.apply(c, FaultMode::None);
+    println!("after the crash: records={:?}", w.laptop.records.keys());
     assert!(
         w.laptop.records.keys().any(|k| k.starts_with(".tmp-")),
         "the debris is kept apart from the store, so `ignored by readers` is never tried"
@@ -113,15 +101,15 @@ fn action() -> impl Strategy<Value = WorldAction> {
     };
     prop_oneof![
         4 => (machine(), any::<bool>(), 0u8..8).prop_map(|(m, c, t)| WorldAction::AppendClaim {
-            machine: m, summary: format!("claim-{t}"), pin_path: Some(LIB.into()), sigkill_mid_write: c }),
+            machine: m, summary: format!("claim-{t}"), pin_path: Some(LIB.into()), crash: c.then_some(CrashPoint::AfterPartialWrite) }),
         3 => (machine(), prop_oneof![Just(RunOp::Start), Just(RunOp::Checkpoint), Just(RunOp::Close)])
-            .prop_map(|(m, op)| WorldAction::AppendRunOp { machine: m, run_id: "r1".into(), op }),
+            .prop_map(|(m, op)| WorldAction::AppendRunOp { machine: m, run_id: "r1".into(), op, crash: None }),
         2 => machine().prop_map(|m| WorldAction::LoosenHeadGate { machine: m, gate_id: "unit".into() }),
         1 => (machine(), 0usize..4).prop_map(|(m, i)| WorldAction::CorruptFinalFile { machine: m, record_idx: i }),
         2 => (machine(), 0usize..4, 0u8..4).prop_map(|(m, i, t)| WorldAction::AppendRefutation {
-            machine: m, target_idx: i, summary: format!("refute-{t}") }),
+            machine: m, target_idx: i, summary: format!("refute-{t}"), crash: None }),
         3 => (machine(), any::<bool>(), any::<bool>()).prop_map(|(m, n, f)| WorldAction::GateRun {
-            machine: m, gate_id: "unit".into(), neg_ctrl_refused: n, fake_unsigned_hermetic: f }),
+            machine: m, gate_id: "unit".into(), neg_ctrl_refused: n, fake_unsigned_hermetic: f, crash: None }),
         3 => machine().prop_map(WorldAction::Push),
         3 => machine().prop_map(WorldAction::Pull),
         2 => Just(WorldAction::VanishAndRespawnSpace),
@@ -160,7 +148,7 @@ fn schedules_reach_the_windows() {
         let mut crashed = [false; 2];
         for a in schedule {
             let idx = |m: &MachineId| usize::from(*m == S);
-            let allowed = |w: &MemWorld, m| {
+            let admissible = |w: &MemWorld, m| {
                 let mut e = Default::default();
                 let _ = m;
                 let _ = w.check_invariants(FaultMode::None, &mut e);
@@ -171,32 +159,32 @@ fn schedules_reach_the_windows() {
                     if w.space
                         .records
                         .keys()
-                        .any(|k| !w.origin.records.contains_key(k)) =>
+                        .any(|k| !w.origin.head().records.contains_key(k)) =>
                 {
                     got.insert("space is destroyed with unpushed records");
                 }
                 WorldAction::AppendClaim {
                     machine,
-                    sigkill_mid_write: true,
+                    crash: Some(_),
                     ..
                 } => crashed[idx(machine)] = true,
-                WorldAction::EditSource { machine, .. } if allowed(&w, *machine) => {
+                WorldAction::EditSource { machine, .. } if admissible(&w, *machine) => {
                     got.insert("edit after a gate was admissible, before the next check");
                 }
                 _ => {}
             }
-            let before = w.origin.records.len();
+            let before = w.origin.head().records.len();
             let push = if let WorldAction::Push(m) = &a {
                 Some(idx(m))
             } else {
                 None
             };
             w.apply(a, FaultMode::None);
-            if push.is_some_and(|i| crashed[i]) && w.origin.records.len() > before {
+            if push.is_some_and(|i| crashed[i]) && w.origin.head().records.len() > before {
                 got.insert("crash, and later a push that adds a record from the same machine");
             }
             for m in [L, S] {
-                let recs = w.load_records_and_corrupt(m, FaultMode::None).0;
+                let recs = records(&w, m);
                 let ev = eval_dag(&recs, &w.clone_ref(m).tree_files);
                 let other = w.clone_ref(if m == L { S } else { L });
                 for r in &recs {

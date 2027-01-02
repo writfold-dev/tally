@@ -12,7 +12,7 @@ step = """pred OutsidePutRecord[r: Record] {
 }
 
 pred Stutter {"""
-assert m.count("pred Stutter {") == 1 and m.count("AppendRecord[r] or Pub") == 1
-m = m.replace("pred Stutter {", step).replace("AppendRecord[r] or Pub", "AppendRecord[r] or OutsidePutRecord[r] or Pub")
+assert m.count("pred Stutter {") == 1 and m.count("AppendRecord[r] or Repair") == 1
+m = m.replace("pred Stutter {", step).replace("AppendRecord[r] or Repair", "AppendRecord[r] or OutsidePutRecord[r] or Repair")
 m += "\nrun VerifyPassesOverACycle { eventually some r: World.verified | r in r.^parents } for 4 but 1..6 steps\n"
 pathlib.Path(sys.argv[1]).write_text(m)

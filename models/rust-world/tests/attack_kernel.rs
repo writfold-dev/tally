@@ -1,77 +1,22 @@
 //! Attack on the world sketch: what its verbs accept. Each test states what the charter asks for.
 //! A red test is an open finding; it goes green when the finding is closed.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod attack_common;
+
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use tally_v1_world_sketch::fs_replay::ObservedFsLedger;
-use tally_v1_world_sketch::mem_world::{MachineId, MemWorld, WorldAction};
+use attack_common::*;
+use tally_v1_world_sketch::fs_replay::TracedFs;
+use tally_v1_world_sketch::mem_world::{MemWorld, WorldAction};
 use tally_v1_world_sketch::model::{
-    Boundary, FaultMode, GateAdmission, PlaneARecord, RecordKind, SlicePin, Standing,
-    VerifyVerdict, admit_boundary, compute_mounted_digest, eval_dag, project_packet, sha256,
-    verify_range,
+    CommitSnapshot, FaultMode, GateAdmission, PlaneARecord, RecordKind, SlicePin, Standing,
+    StoredRecord, compute_mounted_digest, eval_dag, project_packet, sha256, verify_range,
 };
 
-const L: MachineId = MachineId::Laptop;
-const S: MachineId = MachineId::Space;
-const LIB: &str = "src/lib.rs";
-
-fn claim(machine: MachineId, summary: &str) -> WorldAction {
-    WorldAction::AppendClaim {
-        machine,
-        summary: summary.into(),
-        pin_path: Some(LIB.into()),
-        sigkill_mid_write: false,
-    }
-}
-
-fn gate_run(machine: MachineId) -> WorldAction {
-    WorldAction::GateRun {
-        machine,
-        gate_id: "unit".into(),
-        neg_ctrl_refused: true,
-        fake_unsigned_hermetic: false,
-    }
-}
-
-fn world(actions: Vec<WorldAction>) -> MemWorld {
-    let mut w = MemWorld::initial();
-    for a in actions {
-        w.apply(a, FaultMode::None);
-    }
-    w
-}
-
-fn verify(w: &MemWorld, m: MachineId) -> VerifyVerdict {
-    let (recs, corrupt) = w.load_records_and_corrupt(m, FaultMode::None);
-    verify_range(
-        &w.load_origin_records(),
-        &recs,
-        &corrupt,
-        &w.clone_ref(m).tree_files,
-        FaultMode::None,
-    )
-}
-
-fn gate(w: &MemWorld, m: MachineId) -> GateAdmission {
-    let tree = &w.clone_ref(m).tree_files;
-    let ev = eval_dag(&w.load_records_and_corrupt(m, FaultMode::None).0, tree);
-    let changed = BTreeSet::from([String::from(LIB)]);
-    let (base, head) = (&w.origin.base_obligations, &w.clone_ref(m).head_obligations);
-    admit_boundary(
-        &changed,
-        Boundary::Mutate,
-        base,
-        head,
-        &ev,
-        tree,
-        FaultMode::None,
-    )
-}
-
 fn key_of(w: &MemWorld, kind: RecordKind) -> String {
-    let recs = w.load_records_and_corrupt(L, FaultMode::None).0;
+    let recs = records(w, L);
     let r = recs.iter().find(|r| r.kind == kind).expect("record");
     format!("{}.json", r.id)
 }
@@ -140,8 +85,8 @@ fn both_readers_agree_on_a_half_written_record() {
     for (name, json) in &w.laptop.records {
         std::fs::write(store.join(name), json).unwrap();
     }
-    let real = ObservedFsLedger::default().read_records_and_corrupt("verify", dir.path());
-    let double = w.load_records_and_corrupt(L, FaultMode::None);
+    let real = TracedFs::default().read_records_and_corrupt("verify", dir.path());
+    let double = w.load_stored_and_corrupt(L, FaultMode::None);
     assert_eq!(real.unwrap(), double);
 }
 
@@ -153,19 +98,22 @@ fn a_record_cut_inside_a_letter_is_reported_as_corrupt() {
     std::fs::create_dir_all(&store).unwrap();
     let bytes = "{\"schema\":\"tally.record.v1\",\"summary\":\"caf\u{e9}".as_bytes();
     std::fs::write(store.join("ab.json"), &bytes[..bytes.len() - 1]).unwrap();
-    let got = ObservedFsLedger::default().read_records_and_corrupt("verify", dir.path());
+    let got = TracedFs::default().read_records_and_corrupt("verify", dir.path());
     assert!(got.is_ok(), "no verb can read the store any more: {got:?}");
 }
 
 /// The charter protects "records present in any commit of the judged range". The range is c0..c2:
-/// c1 adds `a`, c2 deletes it again. `verify_range` is given the two ends only.
+/// c1 adds `a`, c2 deletes it again. At 54756567 it was given the two ends only.
 #[test]
 fn deletion_inside_the_judged_range_is_noticed() {
-    let mut w = world(vec![claim(L, "a"), claim(L, "b")]);
-    let k = key_of(&w, RecordKind::Claim);
-    w.laptop.records.remove(&k); // c2; c0 is the empty origin
+    let w = world(vec![claim(L, "a"), claim(L, "b")]);
+    let both: Vec<StoredRecord> = stored(&w, L);
+    let c = |records: &[StoredRecord]| CommitSnapshot {
+        records: records.to_vec(),
+    };
+    let range = [c(&[]), c(&both), c(&both[1..])];
     assert!(
-        !verify(&w, L).ok,
+        !verify_range(&range, &[], &w.laptop.tree_files, FaultMode::None).ok,
         "a record of commit c1 is gone and verify passes"
     );
 }
@@ -174,20 +122,9 @@ fn deletion_inside_the_judged_range_is_noticed() {
 #[test]
 fn gate_refuses_over_a_tampered_refutation() {
     let mut w = world(vec![claim(L, "a")]);
-    w.apply(
-        WorldAction::AppendRefutation {
-            machine: L,
-            target_idx: 0,
-            summary: "wrong".into(),
-        },
-        FaultMode::None,
-    );
-    w.apply(gate_run(L), FaultMode::None);
-    assert!(
-        matches!(gate(&w, L), GateAdmission::Refuse { .. }),
-        "set-up"
-    );
-
+    w.apply(refute(L, 0), FaultMode::None);
+    w.apply(gate_run(L, "unit"), FaultMode::None);
+    // A refutation now takes a claim out of the gate, so the undamaged store is admitted.
     let k = key_of(&w, RecordKind::Refutation);
     let mut r: PlaneARecord = serde_json::from_str(&w.laptop.records[&k]).unwrap();
     r.parents.clear();
@@ -207,13 +144,14 @@ fn gate_refuses_when_the_mounted_file_is_gone() {
             machine: L,
             path: LIB.into(),
         },
-        gate_run(L),
+        gate_run(L, "unit"),
     ]);
     let g = gate(&w, L);
     assert!(matches!(g, GateAdmission::Refuse { .. }), "admitted: {g:?}");
 }
 
-/// claim <- refutation <- refutation of the refutation. `TallyV1.als` gives the claim `SNo`.
+/// claim <- refutation <- refutation of the refutation. At 54756567 `TallyV1.als` gave `SNo`; now
+/// both give `Yes`. The chain that is one longer is in `attack_repaired.rs`.
 #[test]
 fn model_and_world_agree_on_a_refuted_refutation() {
     let c = PlaneARecord::build(RecordKind::Claim, "c", "", vec![], vec![], 1);
@@ -226,7 +164,7 @@ fn model_and_world_agree_on_a_refuted_refutation() {
     let ev = eval_dag(&[c.clone(), r1, r2], &BTreeMap::new());
     assert_eq!(
         ev[&c.id].standing,
-        Standing::No,
+        Standing::Yes,
         "the world differs from the model"
     );
 }
@@ -278,7 +216,7 @@ fn a_tampered_record_can_reach_origin_in_the_world() {
     );
     w.apply(WorldAction::Push(L), FaultMode::None);
     assert!(
-        !w.origin.records.is_empty(),
+        !w.origin.head().records.is_empty(),
         "the push did nothing: the harness looked at its own list of tampered ids"
     );
 }
@@ -286,13 +224,12 @@ fn a_tampered_record_can_reach_origin_in_the_world() {
 /// The same content gives the same digest as the kernel uses: no second opinion on the mount.
 #[test]
 fn mount_digest_says_that_a_file_is_missing() {
-    let mounts = BTreeSet::from([String::from("a"), String::from("b")]);
-    let only_b = BTreeSet::from([String::from("b")]);
+    let mounts = [String::from("a"), String::from("b")];
+    let only_b = [String::from("b")];
     let tree = BTreeMap::from([(String::from("b"), b"x".to_vec())]);
     assert_ne!(
         compute_mounted_digest(&tree, &mounts),
         compute_mounted_digest(&tree, &only_b),
         "a missing mounted file leaves no mark in the digest"
     );
-    let _ = S;
 }

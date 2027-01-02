@@ -1,77 +1,25 @@
 //! Attack on the world sketch: the gates of the base, the status of a run, and what a tool can repair.
 //! A red test is an open finding.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod attack_common;
 
-use tally_v1_world_sketch::mem_world::{MachineId, MemWorld, WorldAction};
+use std::collections::BTreeMap;
+
+use attack_common::*;
+use tally_v1_world_sketch::mem_world::{MemWorld, WorldAction};
 use tally_v1_world_sketch::model::{
-    Boundary, FaultMode, GateAdmission, Obligation, PlaneARecord, RecordKind, RunEventData, RunOp,
-    RunStatus, VerifyVerdict, admit_boundary, detect_loosened_gates, eval_dag, eval_run_status,
-    project_packet, verify_range,
+    Boundary, FaultMode, Obligation, PlaneARecord, RecordKind, RunEventData, RunOp, RunStatus,
+    detect_loosened_gates, eval_dag, eval_run_status, project_packet,
 };
-
-const L: MachineId = MachineId::Laptop;
-const LIB: &str = "src/lib.rs";
 
 fn ob(id: &str, mounts: &[&str], control: bool) -> Obligation {
     Obligation {
         id: id.into(),
         boundary: Boundary::Mutate,
-        mount_paths: mounts.iter().map(|m| String::from(*m)).collect(),
+        mount_globs: mounts.iter().map(|m| String::from(*m)).collect(),
+        command: vec!["cargo".into(), "test".into()],
         requires_negative_control: control,
     }
-}
-
-fn apply(w: &mut MemWorld, actions: Vec<WorldAction>) {
-    for a in actions {
-        w.apply(a, FaultMode::None);
-    }
-}
-
-fn gate_run() -> WorldAction {
-    WorldAction::GateRun {
-        machine: L,
-        gate_id: "unit".into(),
-        neg_ctrl_refused: true,
-        fake_unsigned_hermetic: false,
-    }
-}
-
-fn claim() -> WorldAction {
-    WorldAction::AppendClaim {
-        machine: L,
-        summary: "c".into(),
-        pin_path: Some(LIB.into()),
-        sigkill_mid_write: false,
-    }
-}
-
-fn gate(w: &MemWorld) -> GateAdmission {
-    let ev = eval_dag(
-        &w.load_records_and_corrupt(L, FaultMode::None).0,
-        &w.laptop.tree_files,
-    );
-    admit_boundary(
-        &BTreeSet::from([String::from(LIB)]),
-        Boundary::Mutate,
-        &w.origin.base_obligations,
-        &w.laptop.head_obligations,
-        &ev,
-        &w.laptop.tree_files,
-        FaultMode::None,
-    )
-}
-
-fn verify(w: &MemWorld) -> VerifyVerdict {
-    let (recs, corrupt) = w.load_records_and_corrupt(L, FaultMode::None);
-    let base = w.load_origin_records();
-    verify_range(
-        &base,
-        &recs,
-        &corrupt,
-        &w.laptop.tree_files,
-        FaultMode::None,
-    )
 }
 
 // ---- gates
@@ -85,23 +33,26 @@ fn renaming_narrowing_or_dropping_the_control_is_seen() {
         vec![ob("unit", &["a", "b"], false)],
         vec![],
     ] {
-        assert_eq!(detect_loosened_gates(&base, &head).len(), 1, "{head:?}");
+        let seen = detect_loosened_gates(&base, &head, &BTreeMap::new());
+        assert_eq!(seen.len(), 1, "{head:?}");
     }
 }
 
-/// Commit 1 removes the gate, commit 2 adds it again, weaker. Each commit is compared with the one before.
+/// Commit 1 removes the gate, commit 2 adds it again, weaker. Both are on the branch, so the merge base
+/// still has the strong gate.
 #[test]
 fn removing_and_adding_again_in_two_pushes_is_seen() {
-    let strong = [ob("unit", &["a", "b"], true)];
-    let weak = [ob("unit", &["a"], false)];
-    assert!(
-        !detect_loosened_gates(&strong, &[]).is_empty(),
-        "the first step is seen"
-    );
-    assert!(
-        !detect_loosened_gates(&[], &weak).is_empty(),
-        "once the first step is in the base, the weaker gate counts as new"
-    );
+    let mut w = world(vec![
+        WorldAction::LoosenHeadGate {
+            machine: L,
+            gate_id: "unit".into(),
+        },
+        WorldAction::Push(L),
+    ]);
+    w.laptop.head_obligations = vec![ob("unit", &[LIB], false)];
+    apply(&mut w, vec![WorldAction::Push(L), gate_run(L, "unit")]);
+    let g = gate(&w, L);
+    assert!(!allowed(&g), "{g:?}");
 }
 
 /// What is pushed is what the next clone gets.
@@ -131,9 +82,9 @@ fn a_stricter_gate_can_be_met() {
     let mut w = MemWorld::initial();
     w.laptop.tree_files.insert("src/b.rs".into(), b"b".to_vec());
     w.laptop.head_obligations = vec![ob("unit", &[LIB, "src/b.rs"], true)];
-    apply(&mut w, vec![gate_run()]);
-    let g = gate(&w);
-    assert!(matches!(g, GateAdmission::Allow { .. }), "{g:?}");
+    apply(&mut w, vec![gate_run(L, "unit")]);
+    let g = gate(&w, L);
+    assert!(allowed(&g), "{g:?}");
 }
 
 /// A gate that only the head has.
@@ -141,13 +92,9 @@ fn a_stricter_gate_can_be_met() {
 fn a_new_gate_can_be_met() {
     let mut w = MemWorld::initial();
     w.laptop.head_obligations.push(ob("lint", &[LIB], true));
-    let mut lint = gate_run();
-    if let WorldAction::GateRun { gate_id, .. } = &mut lint {
-        *gate_id = "lint".into();
-    }
-    apply(&mut w, vec![gate_run(), lint]);
-    let g = gate(&w);
-    assert!(matches!(g, GateAdmission::Allow { .. }), "{g:?}");
+    apply(&mut w, vec![gate_run(L, "unit"), gate_run(L, "lint")]);
+    let g = gate(&w, L);
+    assert!(allowed(&g), "{g:?}");
 }
 
 // ---- runs
@@ -189,7 +136,7 @@ fn status_of_a_union_is_associative_commutative_and_idempotent() {
     let mut triples = 0u32;
     for a in 0..n {
         for b in 0..n {
-            for c in (0..n).step_by(5) {
+            for c in 0..n {
                 let abc = [&sets[a][..], &sets[b][..], &sets[c][..]].concat();
                 let cba = [&sets[c][..], &sets[b][..], &sets[a][..]].concat();
                 assert_eq!(s(&abc), s(&sets[a | b | c]));
@@ -201,33 +148,8 @@ fn status_of_a_union_is_associative_commutative_and_idempotent() {
     println!("RUN_TRIPLES {triples}");
 }
 
-/// A join on statuses: the status of a union is a function of the two statuses, and never falls.
-#[test]
-fn status_is_a_join_of_statuses() {
-    let f = family();
-    let rank = |s: &RunStatus| match s {
-        RunStatus::Absent => 0,
-        RunStatus::Started => 1,
-        RunStatus::Active => 2,
-        RunStatus::Closed => 3,
-        RunStatus::NeedsReconcile { .. } => 4,
-    };
-    let r = |bits: usize| rank(&eval_run_status(&pick(&f, bits), "r1"));
-    let n = 1usize << f.len();
-    let mut joins: BTreeMap<(u8, u8), BTreeSet<u8>> = BTreeMap::new();
-    let mut falls = 0;
-    for a in 0..n {
-        for b in 0..n {
-            joins.entry((r(a), r(b))).or_default().insert(r(a | b));
-            falls += u32::from(r(a | b) < r(a));
-        }
-    }
-    let unclear: Vec<_> = joins.iter().filter(|(_, v)| v.len() > 1).collect();
-    assert!(
-        unclear.is_empty() && falls == 0,
-        "{falls} unions have a lower status than a part; pairs of statuses with several results: {unclear:?}"
-    );
-}
+// The test that the statuses themselves form a join is gone: the charter now says that only the sets of
+// records are joined.
 
 /// "until a follow-up `Close` referencing both parents resolves the status"
 #[test]
@@ -281,18 +203,24 @@ fn needs_reconcile_is_in_the_packet() {
 /// All sequences of up to four of the tool's own writes on the laptop.
 fn some_verbs_make_verify_pass(w: &MemWorld, depth: u32, seen: &mut u32) -> bool {
     *seen += 1;
-    if verify(w).ok {
+    if verify(w, L).ok {
         return true;
     }
     if depth == 0 {
         return false;
     }
-    let mut verbs = vec![claim(), gate_run()];
+    let mut verbs = vec![
+        WorldAction::RepairCorrupt(L),
+        claim(L, "c"),
+        gate_run(L, "unit"),
+    ];
     for target_idx in 0..w.laptop.records.len() {
-        verbs.push(WorldAction::AppendRefutation {
+        verbs.push(refute(L, target_idx));
+        verbs.push(WorldAction::SupersedeClaim {
             machine: L,
             target_idx,
-            summary: "no longer true".into(),
+            summary: "s".into(),
+            pin_path: Some(LIB.into()),
         });
     }
     for op in [RunOp::Start, RunOp::Checkpoint, RunOp::Close] {
@@ -300,6 +228,7 @@ fn some_verbs_make_verify_pass(w: &MemWorld, depth: u32, seen: &mut u32) -> bool
             machine: L,
             run_id: "r1".into(),
             op,
+            crash: None,
         });
     }
     verbs.into_iter().any(|v| {
@@ -313,17 +242,7 @@ fn some_verbs_make_verify_pass(w: &MemWorld, depth: u32, seen: &mut u32) -> bool
 #[test]
 fn verify_can_pass_again_after_a_pinned_slice_was_edited() {
     let mut w = MemWorld::initial();
-    apply(
-        &mut w,
-        vec![
-            claim(),
-            WorldAction::EditSource {
-                machine: L,
-                path: LIB.into(),
-                new_bytes: b"pub fn answer() -> u32 { 99 }\n".to_vec(),
-            },
-        ],
-    );
+    apply(&mut w, vec![claim(L, "c"), edit(L)]);
     let mut seen = 0;
     let ok = some_verbs_make_verify_pass(&w, 4, &mut seen);
     assert!(
@@ -338,23 +257,15 @@ fn gate_can_admit_again_after_a_pinned_slice_was_edited() {
     apply(
         &mut w,
         vec![
-            claim(),
-            WorldAction::EditSource {
-                machine: L,
-                path: LIB.into(),
-                new_bytes: b"pub fn answer() -> u32 { 99 }\n".to_vec(),
-            },
-            WorldAction::AppendRefutation {
-                machine: L,
-                target_idx: 0,
-                summary: "no longer true".into(),
-            },
-            claim(),
-            gate_run(),
+            claim(L, "c"),
+            edit(L),
+            refute(L, 0),
+            claim(L, "c"),
+            gate_run(L, "unit"),
         ],
     );
-    let g = gate(&w);
-    assert!(matches!(g, GateAdmission::Allow { .. }), "{g:?}");
+    let g = gate(&w, L);
+    assert!(allowed(&g), "{g:?}");
 }
 
 #[test]
@@ -363,7 +274,7 @@ fn verify_can_pass_again_after_one_half_written_record() {
     apply(
         &mut w,
         vec![
-            claim(),
+            claim(L, "c"),
             WorldAction::CorruptFinalFile {
                 machine: L,
                 record_idx: 0,

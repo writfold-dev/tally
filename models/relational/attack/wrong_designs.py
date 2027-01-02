@@ -3,38 +3,41 @@
 
 usage: wrong_designs.py ALLOY-CAPPED OUT-DIR [questions]
 Each design is one or more exact text replacements; a text that does not occur is an error.
-The asserts are never touched. Some questions are appended as `run` commands
+Written for 54756567 and carried over, design by design, to the texts of 20268429.
+NEW holds designs about what that commit added. The asserts are never touched. Some questions are appended as `run` commands
 (QUESTIONS) and asked of the unchanged model.
 """
 import json, pathlib, subprocess, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 MODEL = (HERE.parent / "TallyV1.als").read_text()
-GUARD = "  r not in World.head and r not in World.tampered and r.parents in World.head and pinFresh[r]\n"
+GUARD = "  r not in World.head and r not in World.tampered and r.parents in World.head and r.supersedes in World.head and pinFresh[r]\n"
 APP_FRAME = "  World.head' = World.head + r and World.headGates' = World.headGates and World.tampered' = World.tampered\n"
 RECEIPT = "  World.receipt' = World.receipt ++ g -> World.live[g.mount] and"
-ANC_NO = " or\n   (r.kind = ClaimKind and (some a: r.^parents | evalPin[a] = PinGone or intactRefTargets[a])))\n"
-ANC_YES = (" and\n        (r.kind = ClaimKind =>\n          (all a: r.^parents | a in World.head and pinFresh[a]"
+ANC_NO = " or\n   (r.kind != RefutationKind and (some a: r.^parents | evalPin[a] = PinGone or intactRefTargets[a])))\n"
+ANC_YES = (" and\n        (r.kind != RefutationKind =>\n          (all a: r.^parents | a in World.head and pinFresh[a]"
            " and not staleRefTargets[a] and a not in a.^parents)))\n")
+VPINS = "  all r: World.head | r.parents in World.head and (not resolved[r] implies pinFresh[r])\n"
+GPINS = "  all r: World.head | (r.pinPath = g.mount and not resolved[r]) implies evalStanding[r] = SYes\n"
+CLOSE = "  all r: World.head | (r.kind in (RunCkptKind + RunCloseKind) and r != cl) implies r in cl.^parents\n  World"
+VBASE = "  World.base in World.head and no (World.head & World.tampered)\n"
 
 DESIGNS = [
  ("id-not-hash-at-append", "the tool writes a record whose id is not its hash",
   [(APP_FRAME, APP_FRAME.replace("= World.tampered\n", "= World.tampered + r\n"))]),
  ("verify-skips-hash", "verify does not compare id and hash",
-  [(" and no (World.head & World.tampered)", "")]),
+  [(VBASE, "  World.base in World.head\n")]),
  ("append-missing-parent", "record accepts a parent that is not in the store",
   [(GUARD, GUARD.replace(" and r.parents in World.head", ""))]),
  ("verify-missing-parent", "verify does not look for missing parents",
-  [("  all r: World.head | r.parents in World.head and pinFresh[r]\n", "  all r: World.head | pinFresh[r]\n")]),
+  [(VPINS, VPINS.replace("r.parents in World.head and ", ""))]),
  ("append-self-cycle", "record accepts itself as a parent",
   [(GUARD, GUARD.replace("r.parents in World.head", "r.parents in World.head + r"))]),
  ("verify-not-monotone", "verify does not compare base and head",
   [("  World.base in World.head and no (", "  no (")]),
  ("verify-trusts-a-flag", "verify passes when any negative control was recorded (a caller's flag)",
-  [("  World.base in World.head and no (World.head & World.tampered)\n"
-    "  all r: World.head | r.parents in World.head and pinFresh[r]\n",
-    "  some World.negCtrlRefused or (World.base in World.head and no (World.head & World.tampered) and\n"
-    "  (all r: World.head | r.parents in World.head and pinFresh[r]))\n")]),
+  [(VBASE + VPINS, "  some World.negCtrlRefused or (World.base in World.head and no (World.head & World.tampered) and\n"
+    "  (all r: World.head | r.parents in World.head and (not resolved[r] implies pinFresh[r])))\n")]),
  ("pin-ok-on-changed-bytes", "a changed slice is classed Ok",
   [("  else PinStale\n", "  else PinOk\n")]),
  ("staleness-not-propagated", "standing ignores every ancestor",
@@ -42,21 +45,31 @@ DESIGNS = [
  ("gate-unmet-obligation", "gate check does not compare the receipt with the live bytes",
   [("World.receipt[g] = World.live[g.mount] and g in World.negCtrlRefused\n  all", "g in World.negCtrlRefused\n  all")]),
  ("gate-vacuous-control", "gate check does not ask for a negative control",
-  [(" and g in World.negCtrlRefused\n  all r: World.head | r.pinPath = g.mount implies evalStanding",
-    "\n  all r: World.head | r.pinPath = g.mount implies evalStanding")]),
+  [(" and g in World.negCtrlRefused\n" + GPINS, "\n" + GPINS)]),
  ("receipt-without-a-run", "gate run may write a receipt with any digest it likes",
   [(RECEIPT, "  (some h: BlobHash | World.receipt' = World.receipt ++ g -> h) and")]),
  ("gate-of-base-not-asked", "gate check looks only at the gates of the head",
-  [("  all bg: World.baseGates | bg.mount = g.mount implies bg in World.headGates\n  some", "  some")]),
+  [(" and World.baseGates in World.headGates and g in (World.baseGates", " and g in (World.baseGates")]),
  ("close-wins", "a run is called closed although a checkpoint stands beside the close",
-  [("  cl in World.head and cl.kind = RunCloseKind\n  all ck: World.head | ck.kind = RunCkptKind implies ck in cl.^parents\n",
-    "  cl in World.head and cl.kind = RunCloseKind\n")]),
+  [(CLOSE, "  World")]),
  ("run-never-closes", "a run can never be published as closed",
   [("pred PublishRunClosed[cl: Record] {\n", "pred PublishRunClosed[cl: Record] {\n  some none\n")]),
  ("verify-always-refuses", "verify can never pass",
   [("pred VerifyRange {\n", "pred VerifyRange {\n  some none\n")]),
  ("gate-always-refuses", "gate check can never admit",
   [("pred GateCheck[g: Gate] {\n", "pred GateCheck[g: Gate] {\n  some none\n")]),
+]
+
+NEW = [
+ ("verify-ignores-pins", "verify does not look at pins", [(VPINS, "  all r: World.head | r.parents in World.head\n")]),
+ ("gate-ignores-records", "gate check looks at no record", [(GPINS, "")]),
+ ("anything-is-resolved", "each record counts as resolved", [("  intactRefTargets[r] or\n  (some s", "  some World or intactRefTargets[r] or\n  (some s")]),
+ ("stale-superseder-resolves", "a superseding record with a stale or gone pin still resolves",
+  [("r in s.supersedes and pinFresh[s]", "r in s.supersedes")]),
+ ("refuted-refutation-resolves", "a refutation that was itself refuted still resolves",
+  [(" and pinFresh[ref] and\n  not (some r2: World.head | r2.kind = RefutationKind and ref in r2.parents and pinFresh[r2])", " and pinFresh[ref]")]),
+ ("close-beside-a-close", "a close that never saw the other close is enough",
+  [(CLOSE, CLOSE.replace("(RunCkptKind + RunCloseKind)", "RunCkptKind"))]),
 ]
 
 QUESTIONS = """
@@ -102,6 +115,16 @@ run Q6_ThreeDeepWithNineSteps {
     g in World.admitted and c.pinPath = g.mount and a.pinPath != g.mount and some a.pinPath and
     eventually (evalPin[a] = PinStale and eventually RunGate[g]))
 } for 4 but 1..9 steps
+-- QA: the file of a pin is gone, the claim is superseded by a record without any pin, and verify passes.
+run QA_GonePinSupersededByNothing {
+  eventually (some r, s: World.verified | evalPin[r] = PinGone and not intactRefTargets[r] and
+    r in s.supersedes and no s.pinPath)
+} for 4 but 1..6 steps
+-- QB: the superseding record is itself refuted, and verify passes over the stale claim.
+run QB_RefutedSupersederStillResolves {
+  eventually (some r, s: World.verified | not pinFresh[r] and not intactRefTargets[r] and
+    r in s.supersedes and intactRefTargets[s] and (all x: World.head | r in x.supersedes implies x = s))
+} for 4 but 1..6 steps
 """
 
 def ask(alloy, out, name, text):
@@ -124,14 +147,14 @@ def ask(alloy, out, name, text):
 def main():
     alloy, out = sys.argv[1], pathlib.Path(sys.argv[2]).resolve()
     only_questions = len(sys.argv) > 3
-    for name, what, edits in [] if only_questions else DESIGNS:
+    for name, what, edits in [] if only_questions else DESIGNS + NEW:
         text = MODEL
         for old, new in edits:
             assert text.count(old) == 1, (name, text.count(old), old)
             text = text.replace(old, new)
         r = ask(alloy, out, name, text)
         seen = [k for k, v in r.items() if k.startswith("O") and v == "SAT"]
-        run_red = any(v == "UNSAT" for k, v in r.items() if k.startswith("Happy"))
+        run_red = any(v == "UNSAT" for k, v in r.items() if not k.startswith("O"))
         print(json.dumps({"design": name, "what": what, "refused_by": seen, "only_the_run_is_red": run_red and not seen}), flush=True)
     print(json.dumps({"questions": ask(alloy, out, "questions", MODEL + QUESTIONS)}), flush=True)
 

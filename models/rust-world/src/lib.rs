@@ -6,3 +6,4 @@ pub mod bfs;
 pub mod fs_replay;
 pub mod mem_world;
 pub mod model;
+pub mod oracle;

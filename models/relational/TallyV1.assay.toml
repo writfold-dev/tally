@@ -1,69 +1,53 @@
 variants = []
-outside_actor_steps = [
-  "OutsideEditFile",
-  "OutsideShiftSlice",
-  "OutsideDeleteFile",
-  "OutsideDropHeadGate",
-  "OutsideTamperRecord",
-  "OutsideDropRecord",
-]
-stutter_steps = ["Stutter"]
+outside_actor_steps = []
+stutter_steps = []
 fallback_steps = []
 
 [m3]
 action_atoms = 1
 action_steps = 1
 
-[checks.O1_AcyclicAndVerifyHonest]
+[checks.O1_VerifyRangeSound]
 protected_pred = "some World.verified"
-outside_move = "some r: Record | OutsideTamperRecord[r] or OutsideDropRecord[r]"
-mechanism_preds = ["AppendRecord", "VerifyRange", "RepairRecord"]
+mechanism_preds = ["StoreIntact", "VerifyRangeRule", "PinFresh"]
 
 [checks.O2_GateAdmissionSound]
 protected_pred = "some World.admitted"
-outside_move = "some g: Gate | OutsideDropHeadGate[g]"
-mechanism_preds = ["RunGate", "GateCheck"]
+mechanism_preds = ["StoreIntact", "GateLoosenedUnacked", "ReceiptSatisfies", "GateAdmitRule", "PinFresh"]
 
-[checks.O3_RunMergeDeterministic]
-protected_pred = "some World.closedHead"
-outside_move = "some r: Record | AppendRecord[r]"
-mechanism_preds = ["PublishRunClosed"]
+[checks.O3_RunMergeSound]
+protected_pred = "some World.closedRuns"
+mechanism_preds = ["RunClosedRule"]
 
 [[charter]]
-id = "AppendRecord"
+id = "StoreIntact"
 kind = "clause"
 ground_kind = "check"
-ground_name = "O1_AcyclicAndVerifyHonest"
+ground_name = "O1_VerifyRangeSound"
 
 [[charter]]
-id = "VerifyRange"
+id = "VerifyRangeRule"
 kind = "clause"
 ground_kind = "check"
-ground_name = "O1_AcyclicAndVerifyHonest"
+ground_name = "O1_VerifyRangeSound"
 
 [[charter]]
-id = "RepairRecord"
-kind = "clause"
-ground_kind = "check"
-ground_name = "O1_AcyclicAndVerifyHonest"
-
-[[charter]]
-id = "RunGate"
+id = "GateAdmitRule"
 kind = "clause"
 ground_kind = "check"
 ground_name = "O2_GateAdmissionSound"
 
 [[charter]]
-id = "GateCheck"
+id = "ReceiptSatisfies"
 kind = "clause"
 ground_kind = "check"
 ground_name = "O2_GateAdmissionSound"
 
 [[charter]]
-id = "PublishRunClosed"
+id = "RunClosedRule"
 kind = "clause"
 ground_kind = "check"
-ground_name = "O3_RunMergeDeterministic"
+ground_name = "O3_RunMergeSound"
 
 [[seam]]
 name = "Record.kind"
@@ -87,6 +71,31 @@ supplier = "tool"
 code_ref = "models/rust-world/src/model.rs:1"
 
 [[seam]]
+name = "Record.supersedeReason"
+in_model = true
+in_design = true
+supplier = "tool"
+code_ref = "models/rust-world/src/model.rs:1"
+
+[[seam]]
+name = "Commit.cParents"
+in_model = true
+in_design = true
+supplier = "environment"
+
+[[seam]]
+name = "Commit.cRecs"
+in_model = true
+in_design = true
+supplier = "environment"
+
+[[seam]]
+name = "World.commits"
+in_model = true
+in_design = true
+supplier = "environment"
+
+[[seam]]
 name = "Record.pinPath"
 in_model = true
 in_design = true
@@ -101,19 +110,61 @@ supplier = "tool"
 code_ref = "models/rust-world/src/model.rs:1"
 
 [[seam]]
+name = "Record.runId"
+in_model = true
+in_design = true
+supplier = "tool"
+code_ref = "models/rust-world/src/model.rs:1"
+
+[[seam]]
 name = "Gate.mount"
 in_model = true
 in_design = true
 supplier = "environment"
 
 [[seam]]
-name = "World.base"
+name = "Gate.reqNegCtrl"
 in_model = true
 in_design = true
 supplier = "environment"
 
 [[seam]]
-name = "World.baseGates"
+name = "Receipt.gate"
+in_model = true
+in_design = true
+supplier = "tool"
+code_ref = "models/rust-world/src/model.rs:1"
+
+[[seam]]
+name = "Receipt.digest"
+in_model = true
+in_design = true
+supplier = "tool"
+code_ref = "models/rust-world/src/model.rs:1"
+
+[[seam]]
+name = "Receipt.exitZero"
+in_model = true
+in_design = true
+supplier = "tool"
+code_ref = "models/rust-world/src/model.rs:1"
+
+[[seam]]
+name = "Receipt.negCtrlOk"
+in_model = true
+in_design = true
+supplier = "tool"
+code_ref = "models/rust-world/src/model.rs:1"
+
+[[seam]]
+name = "Receipt.authentic"
+in_model = true
+in_design = true
+supplier = "tool"
+code_ref = "models/rust-world/src/model.rs:1"
+
+[[seam]]
+name = "World.base"
 in_model = true
 in_design = true
 supplier = "environment"
@@ -126,13 +177,13 @@ supplier = "tool"
 code_ref = "models/rust-world/src/mem_world.rs:1"
 
 [[seam]]
-name = "World.headGates"
+name = "World.tampered"
 in_model = true
 in_design = true
 supplier = "environment"
 
 [[seam]]
-name = "World.tampered"
+name = "World.corruptFile"
 in_model = true
 in_design = true
 supplier = "environment"
@@ -150,18 +201,41 @@ in_design = true
 supplier = "environment"
 
 [[seam]]
-name = "World.receipt"
+name = "World.baseGates"
+in_model = true
+in_design = true
+supplier = "environment"
+
+[[seam]]
+name = "World.headGates"
+in_model = true
+in_design = true
+supplier = "environment"
+
+[[seam]]
+name = "World.ackedLoosened"
+in_model = true
+in_design = true
+supplier = "environment"
+
+[[seam]]
+name = "World.receipts"
 in_model = true
 in_design = true
 supplier = "tool"
 code_ref = "models/rust-world/src/model.rs:1"
 
 [[seam]]
-name = "World.negCtrlRefused"
+name = "World.laptopRecs"
 in_model = true
 in_design = true
-supplier = "tool"
-code_ref = "models/rust-world/src/model.rs:1"
+supplier = "environment"
+
+[[seam]]
+name = "World.spaceRecs"
+in_model = true
+in_design = true
+supplier = "environment"
 
 [[seam]]
 name = "World.verified"
@@ -178,7 +252,7 @@ supplier = "tool"
 code_ref = "models/rust-world/src/model.rs:1"
 
 [[seam]]
-name = "World.closedHead"
+name = "World.closedRuns"
 in_model = true
 in_design = true
 supplier = "tool"

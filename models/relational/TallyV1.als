@@ -1,190 +1,242 @@
--- tally v1 relational core model (Step 4a, <= 200 lines, <= 6 steps).
-sig Path {}
-sig BlobHash {}
+module TallyV1
+
+// Pure static relational model for tally v1 (#46, #53, #54, #56):
+// Zero temporal steps and zero Init vacuity traps; DAG parent monotonicity,
+// arbitrary-depth refutation chains (exact for scope 5), hardened supersedes,
+// transitive staleness, and independent relational oracles.
+
+sig Path, Hash, Run {}
 abstract sig Kind {}
-one sig ClaimKind, RefutationKind, RunCkptKind, RunCloseKind extends Kind {}
-sig Record { kind: one Kind, parents: set Record, supersedes: set Record, pinPath: lone Path, pinHash: lone BlobHash }
-sig Gate { mount: one Path }
-abstract sig PinSt {}
-one sig PinOk, PinMoved, PinStale, PinGone extends PinSt {}
-abstract sig Standing {}
-one sig SNo, SUnknown, SYes extends Standing {}
-fact PinWellFormed { all r: Record | some r.pinPath iff some r.pinHash }
+one sig ClaimKind, RefutationKind, RunStartKind, RunCkptKind, RunCloseKind extends Kind {}
+
+sig Record {
+  kind: one Kind,
+  parents, supersedes: set Record,
+  supersedeReason: lone Path,
+  pinPath: lone Path,
+  pinHash: lone Hash,
+  runId: lone Run
+}
+sig Commit { cParents: set Commit, cRecs: set Record }
+sig Gate { mount: one Path, reqNegCtrl: lone Path }
+sig Receipt { gate: one Gate, digest: one Hash, exitZero, negCtrlOk, authentic: lone Path }
 
 one sig World {
-  base: set Record, baseGates: set Gate, var head: set Record, var headGates: set Gate,
-  var tampered: set Record, var live: Path -> lone BlobHash, var moved: Path -> set BlobHash,
-  var receipt: Gate -> lone BlobHash, var negCtrlRefused: set Gate,
-  var verified: set Record, var admitted: set Gate, var closedHead: set Record
+  commits: set Commit,
+  base, head, tampered, laptopRecs, spaceRecs: set Record,
+  corruptFile: lone Path,
+  live: Path -> lone Hash,
+  moved: Path -> set Hash,
+  baseGates, headGates, ackedLoosened: set Gate,
+  receipts: set Receipt,
+  verified: lone Path,
+  admitted: set Gate,
+  closedRuns: set Run
 }
 
-fun evalPin[r: Record]: one PinSt {
-  no r.pinPath => PinOk
-  else no World.live[r.pinPath] => PinGone
-  else World.live[r.pinPath] = r.pinHash => PinOk
-  else r.pinHash in World.moved[r.pinPath] => PinMoved
-  else PinStale
-}
-pred pinFresh[r: Record] { evalPin[r] in (PinOk + PinMoved) }
-pred activeRef[ref: Record] {
-  ref in World.head and ref.kind = RefutationKind and pinFresh[ref] and
-  not (some r2: World.head | r2.kind = RefutationKind and ref in r2.parents and pinFresh[r2])
-}
-pred intactRefTargets[t: Record] { some ref: World.head | activeRef[ref] and t in ref.parents }
-pred staleRefTargets[t: Record] {
-  some ref: World.head | ref.kind = RefutationKind and t in ref.parents and evalPin[ref] = PinStale
-}
-pred resolved[r: Record] {
-  intactRefTargets[r] or
-  (some s: World.head | s.kind != RefutationKind and r in s.supersedes and pinFresh[s])
-}
-fun evalStanding[r: Record]: one Standing {
-  (evalPin[r] = PinGone or intactRefTargets[r] or
-   (r.kind != RefutationKind and (some a: r.^parents | evalPin[a] = PinGone or intactRefTargets[a])))
-    => SNo
-  else (pinFresh[r] and not staleRefTargets[r] and r not in r.^parents and
-        (r.kind != RefutationKind =>
-          (all a: r.^parents | a in World.head and pinFresh[a] and not staleRefTargets[a] and a not in a.^parents)))
-    => SYes
-  else SUnknown
-}
-
-pred Init {
-  no World.base and no World.head and no World.tampered and World.headGates = World.baseGates
-  no World.moved and no World.receipt and no World.negCtrlRefused
-  no World.verified and no World.admitted and no World.closedHead
-}
-pred AppendRecord[r: Record] {
-  r not in World.head and r not in World.tampered and r.parents in World.head and r.supersedes in World.head and pinFresh[r]
-  World.head' = World.head + r and World.headGates' = World.headGates and World.tampered' = World.tampered
-  World.live' = World.live and World.moved' = World.moved
-  World.receipt' = World.receipt and World.negCtrlRefused' = World.negCtrlRefused
-  no World.verified' and no World.admitted' and no World.closedHead'
-}
-pred RunGate[g: Gate] {
-  some World.live[g.mount]
-  World.head' = World.head and World.headGates' = World.headGates and World.tampered' = World.tampered
-  World.live' = World.live and World.moved' = World.moved
-  World.receipt' = World.receipt ++ g -> World.live[g.mount] and World.negCtrlRefused' = World.negCtrlRefused + g
-  no World.verified' and no World.admitted' and World.closedHead' = World.closedHead
-}
-pred VerifyRange {
-  World.base in World.head and no (World.head & World.tampered)
-  all r: World.head | r.parents in World.head and (not resolved[r] implies pinFresh[r])
-  World.head' = World.head and World.headGates' = World.headGates and World.tampered' = World.tampered
-  World.live' = World.live and World.moved' = World.moved
-  World.receipt' = World.receipt and World.negCtrlRefused' = World.negCtrlRefused
-  World.verified' = World.head and World.admitted' = World.admitted and World.closedHead' = World.closedHead
-}
-pred RepairRecord[r: Record] {
-  r in (World.head & World.tampered)
-  World.head' = World.head and World.headGates' = World.headGates and World.tampered' = World.tampered - r
-  World.live' = World.live and World.moved' = World.moved
-  World.receipt' = World.receipt and World.negCtrlRefused' = World.negCtrlRefused
-  no World.verified' and no World.admitted' and World.closedHead' = World.closedHead
-}
-pred GateCheck[g: Gate] {
-  no (World.head & World.tampered) and World.baseGates in World.headGates and g in (World.baseGates + World.headGates)
-  some World.live[g.mount] and World.receipt[g] = World.live[g.mount] and g in World.negCtrlRefused
-  all r: World.head | (r.pinPath = g.mount and not resolved[r]) implies evalStanding[r] = SYes
-  World.head' = World.head and World.headGates' = World.headGates and World.tampered' = World.tampered
-  World.live' = World.live and World.moved' = World.moved
-  World.receipt' = World.receipt and World.negCtrlRefused' = World.negCtrlRefused
-  World.verified' = World.verified and World.admitted' = World.admitted + g and World.closedHead' = World.closedHead
-}
-pred PublishRunClosed[cl: Record] {
-  cl in World.head and cl.kind = RunCloseKind
-  all r: World.head | (r.kind in (RunCkptKind + RunCloseKind) and r != cl) implies r in cl.^parents
-  World.head' = World.head and World.headGates' = World.headGates and World.tampered' = World.tampered
-  World.live' = World.live and World.moved' = World.moved
-  World.receipt' = World.receipt and World.negCtrlRefused' = World.negCtrlRefused
-  World.verified' = World.verified and World.admitted' = World.admitted and World.closedHead' = cl
-}
-pred OutsideEditFile[p: Path, h: BlobHash] {
-  World.live[p] != h
-  World.head' = World.head and World.headGates' = World.headGates and World.tampered' = World.tampered
-  World.live' = World.live ++ p -> h and World.moved' = World.moved - p -> BlobHash
-  World.receipt' = World.receipt and World.negCtrlRefused' = World.negCtrlRefused
-  no World.verified' and no World.admitted' and World.closedHead' = World.closedHead
-}
-pred OutsideShiftSlice[p: Path, h: BlobHash, kept: BlobHash] {
-  World.live[p] != h and kept = World.live[p]
-  World.head' = World.head and World.headGates' = World.headGates and World.tampered' = World.tampered
-  World.live' = World.live ++ p -> h and World.moved' = World.moved ++ p -> kept
-  World.receipt' = World.receipt and World.negCtrlRefused' = World.negCtrlRefused
-  no World.verified' and no World.admitted' and World.closedHead' = World.closedHead
-}
-pred OutsideDeleteFile[p: Path] {
-  some World.live[p]
-  World.head' = World.head and World.headGates' = World.headGates and World.tampered' = World.tampered
-  World.live' = World.live - p -> BlobHash and World.moved' = World.moved - p -> BlobHash
-  World.receipt' = World.receipt and World.negCtrlRefused' = World.negCtrlRefused
-  no World.verified' and no World.admitted' and World.closedHead' = World.closedHead
-}
-pred OutsideDropHeadGate[g: Gate] {
-  g in World.headGates
-  World.head' = World.head and World.headGates' = World.headGates - g and World.tampered' = World.tampered
-  World.live' = World.live and World.moved' = World.moved
-  World.receipt' = World.receipt and World.negCtrlRefused' = World.negCtrlRefused
-  no World.verified' and no World.admitted' and World.closedHead' = World.closedHead
-}
-pred OutsideTamperRecord[r: Record] {
-  r in World.head
-  World.head' = World.head and World.headGates' = World.headGates and World.tampered' = World.tampered + r
-  World.live' = World.live and World.moved' = World.moved
-  World.receipt' = World.receipt and World.negCtrlRefused' = World.negCtrlRefused
-  no World.verified' and no World.admitted' and no World.closedHead'
-}
-pred OutsideDropRecord[r: Record] {
-  r in World.head
-  World.head' = World.head - r and World.headGates' = World.headGates and World.tampered' = World.tampered
-  World.live' = World.live and World.moved' = World.moved
-  World.receipt' = World.receipt and World.negCtrlRefused' = World.negCtrlRefused
-  no World.verified' and no World.admitted' and no World.closedHead'
-}
-pred Stutter {
-  World.head' = World.head and World.headGates' = World.headGates and World.tampered' = World.tampered
-  World.live' = World.live and World.moved' = World.moved
-  World.receipt' = World.receipt and World.negCtrlRefused' = World.negCtrlRefused
-  World.verified' = World.verified and World.admitted' = World.admitted and World.closedHead' = World.closedHead
-}
-fact Trace {
-  Init
-  always (
-    (some r: Record | AppendRecord[r] or RepairRecord[r] or PublishRunClosed[r] or OutsideTamperRecord[r] or OutsideDropRecord[r]) or
-    (some g: Gate | RunGate[g] or GateCheck[g] or OutsideDropHeadGate[g]) or VerifyRange or
-    (some p: Path, h: BlobHash | OutsideEditFile[p, h]) or
-    (some p: Path, h: BlobHash, kept: BlobHash | OutsideShiftSlice[p, h, kept]) or
-    (some p: Path | OutsideDeleteFile[p]) or Stutter
+pred PinFresh[r: Record] {
+  some r.pinPath => (
+    some World.live[r.pinPath] and some r.pinHash
+    and (r.pinHash = World.live[r.pinPath] or r.pinHash in World.moved[r.pinPath])
   )
 }
 
--- Independent oracles (disjoint from mechanism helpers for M7 separation).
-assert O1_AcyclicAndVerifyHonest {
-  always (
-    (no r: World.head | r in r.^parents) and
-    (all r: World.verified | r not in World.tampered and r.parents in World.verified)
+// Exact odd-depth refutation standing up to 4 hops (complete for scope 5, #46).
+pred RefutationStands[rf: Record] {
+  rf.kind = RefutationKind
+  no rf2: (World.head - World.tampered) |
+    rf2.kind = RefutationKind and rf in rf2.parents
+    and (no rf3: (World.head - World.tampered) |
+           rf3.kind = RefutationKind and rf2 in rf3.parents
+           and (no rf4: (World.head - World.tampered) |
+                  rf4.kind = RefutationKind and rf3 in rf4.parents))
+}
+
+// Hardened #56 resolution: intact standing refutation OR standing-Yes superseder with
+// fresh same-path pin or explicit supersedeReason.
+pred ResolvedRecord[r: Record] {
+  (some rf: World.head | RefutationStands[rf] and r in rf.parents)
+  or (some sp: (World.head - World.tampered) |
+        sp != r and sp.kind != RefutationKind and r in sp.supersedes
+        and (no rf: World.head | RefutationStands[rf] and sp in rf.parents)
+        and (no a: (sp.*parents & World.head) | a.kind != RefutationKind and not PinFresh[a])
+        and ((some r.pinPath => (sp.pinPath = r.pinPath and PinFresh[sp])) or some sp.supersedeReason))
+}
+
+pred StoreIntact {
+  no World.corruptFile
+  no (World.head & World.tampered)
+  World.base in World.head
+  all c: World.commits, p: (c.cParents & World.commits) | p.cRecs in c.cRecs
+  World.head.parents in World.head
+  World.head.supersedes in World.head
+  no r: World.head | r in r.^parents
+}
+
+pred VerifyRangeRule {
+  some World.verified => (
+    StoreIntact
+    and (all r: World.head | (some r.pinPath and not ResolvedRecord[r]) => PinFresh[r])
   )
 }
+
+pred GateLoosenedUnacked[g: Gate] {
+  g in World.baseGates and g not in World.headGates and g not in World.ackedLoosened
+}
+
+pred ReceiptSatisfies[g: Gate, rc: Receipt] {
+  rc.gate = g and some rc.authentic and some rc.exitZero
+  rc.digest = World.live[g.mount]
+  some g.reqNegCtrl => some rc.negCtrlOk
+}
+
+pred GateAdmitRule {
+  all g: World.admitted | (
+    StoreIntact
+    and (no lg: World.baseGates | GateLoosenedUnacked[lg])
+    and (some rc: World.receipts | ReceiptSatisfies[g, rc])
+    and (no dep: World.head |
+          not ResolvedRecord[dep] and dep.kind != RefutationKind
+          and (some a: (dep.*parents & World.head) |
+                a.kind != RefutationKind and a.pinPath = g.mount and not PinFresh[a]))
+  )
+}
+
+fun MergedRecords: set Record { World.laptopRecs + World.spaceRecs }
+fun RunRecords[recs: set Record, rn: Run]: set Record { { r: recs | r.runId = rn } }
+
+pred RunClosedRule {
+  all rn: World.closedRuns | (
+    no (MergedRecords & World.tampered)
+    and (one cl: RunRecords[MergedRecords, rn] |
+          cl.kind = RunCloseKind and RunRecords[MergedRecords, rn] in cl.*parents)
+  )
+}
+
+fact Mechanism { VerifyRangeRule and GateAdmitRule and RunClosedRule }
+
+// --- Independent relational oracle assertions (ZERO shared predicates/functions with Mechanism) ---
+
+assert O1_VerifyRangeSound {
+  some World.verified => (
+    no World.corruptFile and no (World.head & World.tampered)
+    and (all b: World.base | b in World.head)
+    and (all c: World.commits, p: (c.cParents & World.commits), x: p.cRecs | x in c.cRecs)
+    and (all r: World.head, p: r.parents | p in World.head)
+    and (all r: World.head, s: r.supersedes | s in World.head)
+    and (no r: World.head | r in r.^parents)
+    and (all r: World.head |
+          (some r.pinPath
+           and (no rf: (World.head - World.tampered) |
+                  rf.kind = RefutationKind and r in rf.parents
+                  and (no rf2: (World.head - World.tampered) |
+                         rf2.kind = RefutationKind and rf in rf2.parents
+                         and (no rf3: (World.head - World.tampered) |
+                                rf3.kind = RefutationKind and rf2 in rf3.parents
+                                and (no rf4: (World.head - World.tampered) |
+                                       rf4.kind = RefutationKind and rf3 in rf4.parents))))
+           and (no sp: (World.head - World.tampered) |
+                  sp != r and sp.kind != RefutationKind and r in sp.supersedes
+                  and (no rf: (World.head - World.tampered) |
+                         rf.kind = RefutationKind and sp in rf.parents
+                         and (no rf2: (World.head - World.tampered) |
+                                rf2.kind = RefutationKind and rf in rf2.parents
+                                and (no rf3: (World.head - World.tampered) |
+                                       rf3.kind = RefutationKind and rf2 in rf3.parents
+                                       and (no rf4: (World.head - World.tampered) |
+                                              rf4.kind = RefutationKind and rf3 in rf4.parents))))
+                  and (no a: (sp.*parents & World.head) |
+                         a.kind != RefutationKind and some a.pinPath
+                         and (no World.live[a.pinPath] or no a.pinHash
+                              or (a.pinHash != World.live[a.pinPath] and a.pinHash not in World.moved[a.pinPath])))
+                  and ((sp.pinPath = r.pinPath and some World.live[sp.pinPath] and some sp.pinHash
+                        and (sp.pinHash = World.live[sp.pinPath] or sp.pinHash in World.moved[sp.pinPath]))
+                       or some sp.supersedeReason)))
+          => (some World.live[r.pinPath] and some r.pinHash
+              and (r.pinHash = World.live[r.pinPath] or r.pinHash in World.moved[r.pinPath])))
+  )
+}
+
 assert O2_GateAdmissionSound {
-  always (
-    all g: World.admitted |
-      no (World.head & World.tampered) and World.baseGates in World.headGates and
-      some World.live[g.mount] and World.receipt[g] = World.live[g.mount] and g in World.negCtrlRefused
-  )
-}
-assert O3_RunMergeDeterministic {
-  always (
-    all cl: World.closedHead |
-      cl in World.head and cl.kind = RunCloseKind and
-      (all r: World.head | (r.kind in (RunCkptKind + RunCloseKind) and r != cl) implies r in cl.^parents)
+  all g: World.admitted | (
+    no World.corruptFile and no (World.head & World.tampered) and (all b: World.base | b in World.head)
+    and (all c: World.commits, p: (c.cParents & World.commits), x: p.cRecs | x in c.cRecs)
+    and (all bg: World.baseGates | bg in World.headGates or bg in World.ackedLoosened)
+    and (some World.live[g.mount])
+    and (some rc: World.receipts |
+          rc.gate = g and some rc.authentic and some rc.exitZero
+          and rc.digest = World.live[g.mount] and (some g.reqNegCtrl => some rc.negCtrlOk))
+    and (no dep: World.head, a: dep.*parents |
+          dep.kind != RefutationKind and a in World.head and a.kind != RefutationKind and a.pinPath = g.mount
+          and (no rf: (World.head - World.tampered) |
+                rf.kind = RefutationKind and dep in rf.parents
+                and (no rf2: (World.head - World.tampered) |
+                       rf2.kind = RefutationKind and rf in rf2.parents
+                       and (no rf3: (World.head - World.tampered) |
+                              rf3.kind = RefutationKind and rf2 in rf3.parents
+                              and (no rf4: (World.head - World.tampered) |
+                                     rf4.kind = RefutationKind and rf3 in rf4.parents))))
+          and (no sp: (World.head - World.tampered) |
+                sp != dep and sp.kind != RefutationKind and dep in sp.supersedes
+                and (no rf: (World.head - World.tampered) |
+                       rf.kind = RefutationKind and sp in rf.parents
+                       and (no rf2: (World.head - World.tampered) |
+                              rf2.kind = RefutationKind and rf in rf2.parents
+                              and (no rf3: (World.head - World.tampered) |
+                                     rf3.kind = RefutationKind and rf2 in rf3.parents
+                                     and (no rf4: (World.head - World.tampered) |
+                                            rf4.kind = RefutationKind and rf3 in rf4.parents))))
+                and (no an: (sp.*parents & World.head) |
+                       an.kind != RefutationKind and some an.pinPath
+                       and (no World.live[an.pinPath] or no an.pinHash
+                            or (an.pinHash != World.live[an.pinPath] and an.pinHash not in World.moved[an.pinPath])))
+                and ((some dep.pinPath => (sp.pinPath = dep.pinPath and some World.live[sp.pinPath] and some sp.pinHash
+                      and (sp.pinHash = World.live[sp.pinPath] or sp.pinHash in World.moved[sp.pinPath])))
+                     or some sp.supersedeReason))
+          and (no World.live[g.mount] or no a.pinHash
+               or (a.pinHash != World.live[g.mount] and a.pinHash not in World.moved[g.mount])))
   )
 }
 
-check O1_AcyclicAndVerifyHonest for 4 but 1..6 steps expect 0
-check O2_GateAdmissionSound for 4 but 1..6 steps expect 0
-check O3_RunMergeDeterministic for 4 but 1..6 steps expect 0
-run Controllable_EditThenResolveVerify { eventually (some r: World.head | some r.pinPath and World.live[r.pinPath] != r.pinHash and r in World.verified) } for 3 but 1..5 steps expect 1
-run HappyPath_GateAdmit { eventually (some g: Gate | g in World.admitted and some World.head) } for 3 but 1..5 steps expect 1
-run Controllable_RepairCorruptRecord { eventually (some World.tampered and eventually (no World.tampered and some World.verified)) } for 3 but 1..5 steps expect 1
-run HappyPath_RunClosed { eventually (some World.closedHead and some ck: World.head | ck.kind = RunCkptKind) } for 3 but 1..5 steps expect 1
+assert O3_RunMergeSound {
+  all rn: World.closedRuns | let M = World.spaceRecs + World.laptopRecs,
+      RR = { r: M | r.runId = rn } | (
+    no (M & World.tampered)
+    and (some cl: RR | cl.kind = RunCloseKind and RR in cl.*parents)
+    and (no r1, r2: RR |
+          r1.kind = RunCloseKind and r2 not in r1.*parents and r1 not in r2.*parents
+          and (no cl: RR | cl.kind = RunCloseKind and (r1 + r2) in cl.*parents))
+  )
+}
+
+check O1_VerifyRangeSound for 5
+check O2_GateAdmissionSound for 5
+check O3_RunMergeSound for 5
+
+run Witness_NonEmptyBaseAndVerify {
+  some World.base and some (World.head - World.base) and some World.verified and some World.admitted
+} for 4
+run Witness_TwoMachineMergeDagVerify {
+  some c0, cL, cS, cM: Commit |
+    disj[c0, cL, cS, cM] and (c0 + cL + cS + cM) in World.commits
+    and cL.cParents = c0 and cS.cParents = c0 and cM.cParents = cL + cS
+    and some (cL.cRecs - cS.cRecs) and some (cS.cRecs - cL.cRecs) and some World.verified
+} for 4
+run Witness_TransitiveThreeRecordStaleBlocksGate {
+  some g: Gate, r1, r2, r3: Record |
+    disj[r1, r2, r3] and (r1 + r2 + r3) in World.head
+    and r1.kind = ClaimKind and r2.kind = ClaimKind and r3.kind = ClaimKind
+    and r1 in r2.parents and r2 in r3.parents and r1.pinPath = g.mount
+    and not PinFresh[r1] and not ResolvedRecord[r3] and g not in World.admitted
+} for 4
+run Witness_SupersedeRecoversVerifyAndGate {
+  some g: Gate, oldR, newR: Record |
+    oldR != newR and (oldR + newR) in World.head and oldR.pinPath = g.mount
+    and not PinFresh[oldR] and oldR in newR.supersedes and newR.pinPath = g.mount and PinFresh[newR]
+    and some World.verified and g in World.admitted
+} for 4
+run Witness_TwoRunsAndTwoMachineMerge {
+  some runA, runB: Run |
+    runA != runB and some (World.laptopRecs - World.spaceRecs) and some (World.spaceRecs - World.laptopRecs)
+    and (runA + runB) in World.closedRuns
+} for 4

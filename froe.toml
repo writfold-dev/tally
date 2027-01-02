@@ -81,7 +81,7 @@ atomic_writes = ["plane_a_records"]
 reads = ["plane_a_records", "source_tree"]
 emits = ["tally.record.v1"]
 effects = ["append_content_addressed_record"]
-flags = ["--kind", "--summary", "--body", "--parent", "--pin", "--supersedes", "--json", "--jsonl"]
+flags = ["--kind", "--summary", "--body", "--parent", "--pin", "--supersedes", "--supersede-reason", "--json", "--jsonl"]
 
 [[verbs]]
 name = "run"
@@ -181,6 +181,12 @@ affects_branches = ["resolve_superseded_stale_claim"]
 affects_outputs = ["tally.record.v1.supersedes"]
 
 [[flags]]
+name = "--supersede-reason"
+verbs = ["record"]
+affects_branches = ["justify_superseding_without_same_path_pin"]
+affects_outputs = ["tally.record.v1.supersede_reason"]
+
+[[flags]]
 name = "--run-action"
 verbs = ["run"]
 affects_branches = ["select_run_start_checkpoint_close_list"]
@@ -252,6 +258,7 @@ fields = [
   { name = "parents", type = "any", required = true },
   { name = "pins", type = "any", required = true },
   { name = "supersedes", type = "any", required = false },
+  { name = "supersede_reason", type = "string", required = false },
   { name = "gate_receipt", type = "any", required = false },
   { name = "run_event", type = "any", required = false },
   { name = "created_seq", type = "int", required = true },

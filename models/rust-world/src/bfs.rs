@@ -38,15 +38,15 @@ impl BfsReport {
     /// Assert a truly exhaustive finite-scope BFS completed with zero pruning and zero violations.
     pub fn assert_truly_exhausted_clean(&self) {
         assert!(
+            self.violation.is_none(),
+            "BFS found invariant violation: {:?}",
+            self.violation
+        );
+        assert!(
             self.exhausted && !self.bound_hit && self.depth_pruned_states == 0,
             "Expected truly exhaustive BFS, but bound_hit={} depth_pruned_states={}",
             self.bound_hit,
             self.depth_pruned_states
-        );
-        assert!(
-            self.violation.is_none(),
-            "BFS found invariant violation: {:?}",
-            self.violation
         );
     }
 
@@ -130,7 +130,10 @@ fn small_exhaustive_alphabet(state: &MemWorld) -> Vec<WorldAction> {
         });
     }
     if !state.laptop_tampered.is_empty() {
-        actions.push(WorldAction::RepairCorrupt(MachineId::Laptop));
+        actions.push(WorldAction::RepairCorrupt {
+            machine: MachineId::Laptop,
+            crash: None,
+        });
     }
     actions
 }
@@ -224,6 +227,14 @@ fn push_writer_actions(state: &MemWorld, actions: &mut Vec<WorldAction>) {
                 machine: MachineId::Laptop,
                 target_idx: 0,
                 summary: String::from("refute"),
+                crash: None,
+            });
+            actions.push(WorldAction::SupersedeClaim {
+                machine: MachineId::Laptop,
+                target_idx: 0,
+                summary: String::from("supersede"),
+                pin_path: Some(String::from("src/lib.rs")),
+                supersede_reason: Some(String::from("updated slice")),
                 crash: None,
             });
         }

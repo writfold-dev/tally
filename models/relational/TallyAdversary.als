@@ -7,7 +7,7 @@
  * Run with:   models/relational/calibrate.py
  *
  * Evidence class: `bounded-model`. Every result holds for the scopes written on the commands
- * (6 commits and 7 steps for a check), not for unbounded histories.
+ * (4 commits and 5 steps for a check, `HonestChangeLands` 3 and 3), not for unbounded histories.
  *
  * WHAT IS MODELLED
  *   - `main` advances, or refuses to advance, one submitted PR at a time. The submitted commit is
@@ -650,6 +650,10 @@ assert SomeOperatorKeyStaysActive {
 // Beside each check stands a run at the same scope, `Case_<check>`. In it the condition of the check
 // holds, the thing it protects is there, and the adversary has asked for a merge with a signature it
 // forged with a leaked key. So no check passes because its case never comes up.
+// A history starts at any trust anchor (`init`), so 4 commits are three merges after an arbitrary
+// past. `HonestChangeLands` speaks about one merge and is searched at 3 commits and 3 steps: at 4
+// and 5 it gave no answer within twelve minutes. That these scopes are large enough for every
+// attack below has not been measured.
 pred adversaryMoved { some Main.asked & forged }
 fun forged: set Commit { {c: Commit | some a: c.ledger + c.policyApproval + c.compactionApproval - HonestlySigned | some a.signer} }
 

@@ -1,0 +1,315 @@
+# Tight Unix v1 boundary manifest for `tally` (Step 3 gate).
+#
+# Matches `docs/v1/world-charter.md` 1-to-1:
+# - ONE authority boundary (`git-epistemic-ledger`)
+# - ONE durable crash component (`plane_a_records` at `.tally/records`)
+# - Nine orthogonal primitive verbs: `init`, `record`, `run`, `find`, `stale`,
+#   `impact`, `gate`, `packet`, `verify`
+# - Zero machine-local durable state
+# - Signed Plane-B policy/key-rotation ceremonies and OS sandboxing (`box`) are
+#   explicitly split out of `tally` v1.
+
+schema_version = 1
+
+[tool]
+name = "tally"
+summary = "Git-native epistemic ledger, staleness detector, boundary gatekeeper, and bounded handover tool"
+authority = ["files", "process"]
+authority_boundary = "git-epistemic-ledger"
+assumptions = [
+  "AS1-sha256-collision-resistance",
+  "AS2-posix-atomic-temp-fsync-rename-dir-fsync",
+  "AS3-git-3way-merge-for-plane-a-records",
+  "no-machine-local-durable-state",
+]
+
+# --- Entities -----------------------------------------------------------------
+
+[[entities]]
+name = "plane_a_records"
+kind = "durable"
+store = ".tally/records"
+description = "Immutable content-addressed Plane-A JSON records keyed by SHA-256 content ID"
+
+[[entities]]
+name = "tmp_write_debris"
+kind = "ephemeral"
+store = ".tally/records/.tmp-*"
+description = "Unfinished temp files left by killed writes; ignored by readers and cleaned by verify --repair"
+
+[[entities]]
+name = "source_tree"
+kind = "external"
+store = "."
+description = "Tracked repository files referenced read-only by SlicePins and plain Git-reviewed .tally/gates/*.toml"
+
+[[entities]]
+name = "git_history"
+kind = "external"
+store = ".git"
+description = "Base-commit obligations, intermediate commits in base..head, and origin transport across clones"
+
+# --- Safety & Continuity Objectives -------------------------------------------
+
+[[objectives]]
+name = "O1_ledger_integrity_and_verify_range"
+watches = ["plane_a_records"]
+description = "Record filenames match <id>.json, schema and canonical hash hold, every commit in base..head is monotone, stale claims resolve via supersedes/refutation, and verify --repair recovers damaged files"
+
+[[objectives]]
+name = "O2_staleness_standing_and_boundary_admission"
+watches = ["plane_a_records"]
+description = "4-way SlicePin staleness, monotone Kleene standing, impact analysis, and base-anchored single-closure M gate admission with non-vacuous controls and explicit loosened-gate review"
+
+[[objectives]]
+name = "O3_cross_machine_continuity"
+watches = ["plane_a_records"]
+description = "Lossless laptop <-> rotating ephemeral machine handover via Git-resident .tally/records, causal-dominator run reconciliation, and exact-byte handover packets"
+
+# --- Nine Orthogonal Primitive Verbs ------------------------------------------
+
+[[verbs]]
+name = "init"
+atomic_writes = ["plane_a_records"]
+reads = []
+effects = ["initialize_plane_a_record_store"]
+flags = ["--json", "--jsonl"]
+
+[[verbs]]
+name = "record"
+atomic_writes = ["plane_a_records"]
+reads = ["plane_a_records", "source_tree"]
+emits = ["tally.record.v1"]
+effects = ["append_content_addressed_record"]
+flags = ["--kind", "--summary", "--body", "--parent", "--pin", "--supersedes", "--json", "--jsonl"]
+
+[[verbs]]
+name = "run"
+atomic_writes = ["plane_a_records"]
+reads = ["plane_a_records"]
+observes = ["plane_a_records"]
+emits = ["tally.record.v1"]
+effects = ["manage_immutable_run_records"]
+flags = ["--run-action", "--json", "--jsonl"]
+
+[[verbs]]
+name = "find"
+atomic_writes = []
+reads = ["plane_a_records", "source_tree"]
+observes = ["plane_a_records"]
+emits = ["tally.record.v1", "collet.loc.v1"]
+effects = ["query_records_and_why_provenance"]
+flags = ["--why", "--locs", "--json", "--jsonl"]
+
+[[verbs]]
+name = "stale"
+atomic_writes = []
+reads = ["plane_a_records", "source_tree"]
+observes = ["plane_a_records"]
+emits = ["collet.loc.v1"]
+effects = ["evaluate_slice_pin_staleness"]
+flags = ["--locs", "--json", "--jsonl"]
+
+[[verbs]]
+name = "impact"
+atomic_writes = []
+reads = ["plane_a_records", "source_tree", "git_history"]
+observes = ["plane_a_records"]
+emits = ["tally.impact.v1", "collet.loc.v1"]
+effects = ["project_path_impact_and_base_anchored_owed_gates"]
+flags = ["--boundary", "--locs", "--json", "--jsonl"]
+
+[[verbs]]
+name = "gate"
+atomic_writes = ["plane_a_records"]
+reads = ["plane_a_records", "source_tree", "git_history"]
+observes = ["plane_a_records"]
+emits = ["tally.record.v1", "tally.admission.v1"]
+effects = ["check_run_and_inspect_single_closure_gates"]
+flags = ["--boundary", "--gate-action", "--ack-loosened", "--json", "--jsonl"]
+
+[[verbs]]
+name = "packet"
+atomic_writes = []
+reads = ["plane_a_records", "source_tree"]
+observes = ["plane_a_records"]
+emits = ["tally.packet.v1"]
+effects = ["project_exact_byte_handover_packet"]
+flags = ["--budget", "--json", "--jsonl"]
+
+[[verbs]]
+name = "verify"
+atomic_writes = ["plane_a_records"]
+reads = ["plane_a_records", "source_tree", "git_history"]
+observes = ["plane_a_records"]
+effects = ["verify_range_integrity_and_repair_corrupt_files"]
+flags = ["--repair", "--json", "--jsonl"]
+
+# --- Flags --------------------------------------------------------------------
+
+[[flags]]
+name = "--kind"
+verbs = ["record"]
+affects_outputs = ["tally.record.v1.kind"]
+
+[[flags]]
+name = "--summary"
+verbs = ["record"]
+affects_outputs = ["tally.record.v1.summary"]
+
+[[flags]]
+name = "--body"
+verbs = ["record"]
+affects_outputs = ["tally.record.v1.body"]
+
+[[flags]]
+name = "--parent"
+verbs = ["record"]
+affects_branches = ["validate_parent_digest_link"]
+affects_outputs = ["tally.record.v1.parents"]
+
+[[flags]]
+name = "--pin"
+verbs = ["record"]
+affects_branches = ["hash_live_source_slice"]
+affects_outputs = ["tally.record.v1.pins"]
+
+[[flags]]
+name = "--supersedes"
+verbs = ["record"]
+affects_branches = ["resolve_superseded_stale_claim"]
+affects_outputs = ["tally.record.v1.supersedes"]
+
+[[flags]]
+name = "--run-action"
+verbs = ["run"]
+affects_branches = ["select_run_start_checkpoint_close_list"]
+affects_outputs = ["tally.record.v1.run_event"]
+
+[[flags]]
+name = "--why"
+verbs = ["find"]
+affects_branches = ["resolve_path_line_provenance"]
+affects_outputs = ["collet.loc.v1"]
+
+[[flags]]
+name = "--locs"
+verbs = ["find", "stale", "impact"]
+affects_outputs = ["collet.loc.v1"]
+
+[[flags]]
+name = "--boundary"
+verbs = ["impact", "gate"]
+affects_branches = ["filter_owed_obligations_by_boundary"]
+affects_outputs = ["tally.impact.v1.boundary", "tally.admission.v1.boundary"]
+
+[[flags]]
+name = "--gate-action"
+verbs = ["gate"]
+affects_branches = ["select_gate_check_run_status"]
+affects_outputs = ["tally.admission.v1"]
+
+[[flags]]
+name = "--ack-loosened"
+verbs = ["gate"]
+affects_branches = ["acknowledge_bound_base_gate_diff"]
+affects_outputs = ["tally.admission.v1.loosened_gates"]
+
+[[flags]]
+name = "--budget"
+verbs = ["packet"]
+affects_outputs = ["tally.packet.v1.bytes"]
+
+[[flags]]
+name = "--repair"
+verbs = ["verify"]
+affects_branches = ["restore_corrupt_record_from_git_or_clean_debris"]
+affects_outputs = ["repaired_record_report"]
+
+[[flags]]
+name = "--json"
+verbs = ["init", "record", "run", "find", "stale", "impact", "gate", "packet", "verify"]
+affects_outputs = ["structured_json_output"]
+
+[[flags]]
+name = "--jsonl"
+verbs = ["init", "record", "run", "find", "stale", "impact", "gate", "packet", "verify"]
+affects_outputs = ["streaming_jsonl_output"]
+
+# --- Typed Seams --------------------------------------------------------------
+
+[[seams]]
+name = "tally.record.v1"
+direction = "produces"
+version = 1
+format = "jsonl"
+fields = [
+  { name = "schema", type = "string", required = true },
+  { name = "id", type = "string", required = true },
+  { name = "kind", type = "enum:claim|evidence|refutation|task|checkpoint|run", required = true },
+  { name = "summary", type = "string", required = true },
+  { name = "body", type = "string", required = true },
+  { name = "parents", type = "any", required = true },
+  { name = "pins", type = "any", required = true },
+  { name = "supersedes", type = "any", required = false },
+  { name = "gate_receipt", type = "any", required = false },
+  { name = "run_event", type = "any", required = false },
+  { name = "created_seq", type = "int", required = true },
+]
+
+[[seams]]
+name = "tally.packet.v1"
+direction = "produces"
+version = 1
+format = "jsonl"
+fields = [
+  { name = "schema", type = "string", required = true },
+  { name = "tier", type = "int", required = true },
+  { name = "record_id", type = "string", required = true },
+  { name = "kind", type = "enum:claim|evidence|refutation|task|checkpoint|run", required = true },
+  { name = "standing", type = "enum:yes|unknown|no", required = true },
+  { name = "summary", type = "string", required = true },
+  { name = "bytes", type = "int", required = true },
+]
+
+[[seams]]
+name = "collet.loc.v1"
+direction = "produces"
+version = 1
+format = "jsonl"
+fields = [
+  { name = "schema", type = "string", required = true },
+  { name = "path", type = "string", required = true },
+  { name = "line", type = "int", required = true },
+  { name = "col", type = "int", required = true },
+  { name = "severity", type = "enum:error|info|warning", required = true },
+  { name = "code", type = "string", required = true },
+  { name = "text", type = "string", required = true },
+]
+
+[[seams]]
+name = "tally.impact.v1"
+direction = "produces"
+version = 1
+format = "jsonl"
+fields = [
+  { name = "schema", type = "string", required = true },
+  { name = "boundary", type = "enum:mutate|commit|merge", required = true },
+  { name = "record_id", type = "string", required = true },
+  { name = "standing", type = "enum:yes|unknown|no", required = true },
+  { name = "direct", type = "bool", required = true },
+  { name = "loosened_gates", type = "any", required = true },
+]
+
+[[seams]]
+name = "tally.admission.v1"
+direction = "produces"
+version = 1
+format = "jsonl"
+fields = [
+  { name = "schema", type = "string", required = true },
+  { name = "boundary", type = "enum:mutate|commit|merge", required = true },
+  { name = "allowed", type = "bool", required = true },
+  { name = "reasons", type = "any", required = true },
+  { name = "loosened_gates", type = "any", required = true },
+]

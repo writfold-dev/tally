@@ -1,0 +1,254 @@
+{
+  "comment": "Changes of TallyAdversary.als that its commands must notice. Each edit replaces text that occurs exactly once. Run by calibrate.py.",
+  "controls": [
+    {
+      "id": "unsigned-takeover",
+      "why": "An outside review: a policy approval without a signature is accepted if the new active keys are the adversary's. All twelve checks passed, because the takeover made their condition false.",
+      "edits": [
+        [
+          "    some a.signer & base.policy.operatorKeys\n    a.fromPolicy = base.policy",
+          "    some (a.signer & base.policy.operatorKeys) or (no a.signer and some (head.policy.operatorKeys & Adversary.keys))\n    a.fromPolicy = base.policy"
+        ]
+      ],
+      "seen_by": [
+        "PolicyWalksOnlyHonestlyApprovedEdges"
+      ]
+    },
+    {
+      "id": "rotation-lowers-records",
+      "why": "An outside review: a record is verified only while its key is active, so an honest rotation lowers it. No check saw it; one run did.",
+      "edits": [
+        [
+          "all x: r.*deps | isActive[x, c] and ranked[x, c.policy]",
+          "all x: r.*deps | isActive[x, c] and some (x.signer & c.policy.operatorKeys)"
+        ]
+      ],
+      "seen_by": [
+        "HonestRecordStaysVerified",
+        "HappyPath_KeyRotationPreservesPriorEpochHumanAttestedRecord"
+      ]
+    },
+    {
+      "id": "rotation-lowers-checks",
+      "why": "The same for receipts. This is how the RFCs are written: verifier keys have no history there.",
+      "edits": [
+        [
+          "some r.signer & (c.policy.historicalVerifierKeys - c.policy.revokedVerifierKeys)",
+          "some r.signer & c.policy.verifierKeys"
+        ]
+      ],
+      "seen_by": [
+        "HonestReceiptStaysShownAsPassed",
+        "HappyPath_VerifierRotationKeepsPassedChecks"
+      ]
+    },
+    {
+      "id": "no-ancestry",
+      "why": "A head that does not contain the base is accepted.",
+      "edits": [
+        [
+          "  base in head.*parents",
+          "  some base and some head"
+        ]
+      ],
+      "seen_by": [
+        "TargetTipNeverDivergesFromAncestry"
+      ]
+    },
+    {
+      "id": "unsigned-compaction",
+      "why": "A compaction needs no signature.",
+      "edits": [
+        [
+          "    some a.signer & base.policy.operatorKeys\n    a.fromLedger",
+          "    a.fromLedger"
+        ]
+      ],
+      "seen_by": [
+        "PlaneAGrowOnlyWithoutOperatorCompaction"
+      ]
+    },
+    {
+      "id": "unranked-curation",
+      "why": "An event of any rank counts.",
+      "edits": [
+        [
+          "  ranked[e.target, c.policy] implies ranked[e, c.policy]",
+          "  some c"
+        ]
+      ],
+      "seen_by": [
+        "PrincipalOrderedCurationAndPerRunAck"
+      ]
+    },
+    {
+      "id": "standing-not-hereditary",
+      "why": "A record is verified whatever it cites.",
+      "edits": [
+        [
+          "all x: r.*deps | isActive[x, c] and ranked[x, c.policy]",
+          "all x: r | isActive[x, c] and ranked[x, c.policy]"
+        ]
+      ],
+      "seen_by": [
+        "HereditaryStandingIsHonest"
+      ]
+    },
+    {
+      "id": "old-verifier-signs-new-receipt",
+      "why": "The history of verifier keys without the rule that new receipts carry an active key.",
+      "edits": [
+        [
+          "  (Receipt & head.ledger - base.ledger).signer in base.policy.verifierKeys + head.policy.verifierKeys\n",
+          ""
+        ]
+      ],
+      "seen_by": [
+        "OnlyHonestReceiptsAreShownAsPassed"
+      ]
+    },
+    {
+      "id": "any-verifier-key",
+      "why": "A receipt signed by any key satisfies a gate.",
+      "edits": [
+        [
+          "  some r.signer & base.policy.verifierKeys\n",
+          "  some r.signer and some base\n"
+        ]
+      ],
+      "seen_by": [
+        "SingleMountedClosureEnforcesEveryMountedEdit"
+      ]
+    },
+    {
+      "id": "gates-of-head",
+      "why": "The gates of the new policy are enforced, so a pull request can remove a gate and break it at once.",
+      "edits": [
+        [
+          "all g: base.policy.gates | gateOwed",
+          "all g: head.policy.gates | gateOwed"
+        ]
+      ],
+      "seen_by": [
+        "SingleMountedClosureEnforcesEveryMountedEdit",
+        "ProhibitedGateFreezesItsClosure",
+        "ProhibitedClosureChangesOnlyAfterHonestRemoval"
+      ]
+    },
+    {
+      "id": "revocation-can-be-undone",
+      "why": "A policy change may drop a key from the revoked set.",
+      "edits": [
+        [
+          "  base.policy.revokedOperatorKeys in head.policy.revokedOperatorKeys\n",
+          ""
+        ]
+      ],
+      "seen_by": [
+        "RevokedKeyAuthorisesNothing",
+        "RevokedKeyLosesItsPastAuthority"
+      ]
+    },
+    {
+      "id": "old-operator-signs-new-record",
+      "why": "A new record may carry any key.",
+      "edits": [
+        [
+          "  (Record & head.ledger - base.ledger).signer in base.policy.operatorKeys + head.policy.operatorKeys\n",
+          ""
+        ]
+      ],
+      "seen_by": [
+        "KeyOutsideActiveSetSignsNothingNew"
+      ]
+    },
+    {
+      "id": "retire-has-no-effect",
+      "why": "A signed Retire changes nothing.",
+      "edits": [
+        [
+          "  not isRetired[r, c]\n",
+          ""
+        ]
+      ],
+      "seen_by": [
+        "SignedCurationTakesEffect"
+      ]
+    },
+    {
+      "id": "no-override",
+      "why": "The owner's override is not accepted.",
+      "edits": [
+        [
+          "    policyChangeSigned[base, head] or head in OwnerOverride\n",
+          "    policyChangeSigned[base, head]\n"
+        ]
+      ],
+      "seen_by": [
+        "OwnersOverrideAlwaysTakesTheProjectBack"
+      ]
+    },
+    {
+      "id": "lock-out",
+      "why": "A policy change may leave no active operator key.",
+      "edits": [
+        [
+          "    some head.policy.operatorKeys\n    keyEpochsPreserved",
+          "    keyEpochsPreserved"
+        ]
+      ],
+      "seen_by": [
+        "SomeOperatorKeyStaysActive"
+      ]
+    },
+    {
+      "id": "nothing-ever-merges",
+      "why": "The gate refuses everything. Every safety statement is content with that.",
+      "edits": [
+        [
+          "pred mergePr[c: Commit] { verify[Main.tip, c] }",
+          "pred mergePr[c: Commit] { c != c }"
+        ]
+      ],
+      "seen_by": [
+        "HonestChangeLands"
+      ]
+    },
+    {
+      "id": "active-key-not-in-the-history",
+      "why": "A policy change may enrol a key without writing it into the history. The state after it is not one that the checks could have started from.",
+      "edits": [
+        [
+          "  head.policy.operatorKeys in head.policy.historicalOperatorKeys\n",
+          ""
+        ]
+      ],
+      "seen_by": [
+        "EveryStateCouldBeTheAnchor"
+      ]
+    },
+    {
+      "id": "rank-only-after-rotation",
+      "why": "The signature of an active key does not count until the key is rotated out.",
+      "edits": [
+        [
+          "some a.signer & (p.historicalOperatorKeys - p.revokedOperatorKeys)",
+          "some a.signer & (p.historicalOperatorKeys - p.operatorKeys)"
+        ]
+      ],
+      "seen_by": [
+        "SignedRecordIsVerifiedWhenItLands"
+      ]
+    }
+  ],
+  "view": [
+    "isVerified",
+    "isShown",
+    "shownAsPassed"
+  ],
+  "no_statement": {},
+  "first_ask": {},
+  "beyond_the_checks": {
+    "Limit_ReplayedApprovalReEnrolsLeakedVerifierKey": "Three of its merges only build the past that the anchor may already have."
+  }
+}

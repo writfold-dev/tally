@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use attack_common::*;
+use tally_v1_world_sketch::fs_replay::TracedFs;
 use tally_v1_world_sketch::mem_world::{GitOpOutcome, MachineId, MemWorld, WorldAction};
 use tally_v1_world_sketch::model::{
     FaultMode, RunOp, RunStatus, Standing, eval_dag, eval_run_status,
@@ -374,7 +375,9 @@ fn debris_goes_to_origin_as_in_git() {
         },
         FaultMode::None,
     );
-    fs::create_dir_all(dirs[0].join(".tally/records")).unwrap();
+    let mut fs_side = TracedFs::default();
+    fs_side.register_repo(&dirs[0]);
+    fs_side.verb_init(&dirs[0]).unwrap();
     for (k, v) in &w.laptop.records {
         fs::write(dirs[0].join(".tally/records").join(k), v).unwrap();
     }
@@ -383,9 +386,45 @@ fn debris_goes_to_origin_as_in_git() {
     must(&dirs[0], &["push", "-q", "origin", "main"]);
     w.apply(WorldAction::Push(L), FaultMode::None);
     let double: BTreeSet<String> = w.origin.head().records.keys().cloned().collect();
-    assert_eq!(
-        origin_state(&tmp.path().join("origin.git")).0,
-        double,
-        "Git, then the double"
-    );
+    let mut real = origin_state(&tmp.path().join("origin.git")).0;
+    real.remove(".gitignore");
+    assert_eq!(real, double, "Git, then the double");
+}
+
+/// What `git merge` and the double do with one file that both sides changed.
+fn merge_both(base: &str, ours: &str, theirs: &str) -> (Option<String>, Option<String>) {
+    let tmp = tempfile::TempDir::new().unwrap();
+    for (n, s) in [("b", base), ("l", ours), ("r", theirs)] {
+        fs::write(tmp.path().join(n), s).unwrap();
+    }
+    let out = Command::new("git")
+        .current_dir(tmp.path())
+        .args(["merge-file", "-p", "l", "b", "r"])
+        .output()
+        .unwrap();
+    let git = out
+        .status
+        .success()
+        .then(|| String::from_utf8(out.stdout).unwrap());
+    let double = tally_v1_world_sketch::mem_world::merge_three_way_lines(
+        base.as_bytes(),
+        ours.as_bytes(),
+        theirs.as_bytes(),
+    )
+    .map(|b| String::from_utf8(b).unwrap());
+    (git, double)
+}
+
+/// Two neighbouring lines: Git calls it a conflict.
+#[test]
+fn edits_of_neighbouring_lines_conflict_as_in_git() {
+    let (git, double) = merge_both("a\nb\nc\n", "A\nb\nc\n", "a\nB\nc\n");
+    assert_eq!(git, double, "Git, then the double");
+}
+
+/// One side adds a line at the top, the other changes the last line: Git merges.
+#[test]
+fn an_added_line_merges_as_in_git() {
+    let (git, double) = merge_both("a\nb\nc\nd\ne\n", "new\na\nb\nc\nd\ne\n", "a\nb\nc\nd\nE\n");
+    assert_eq!(git, double, "Git, then the double");
 }

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 
 use attack_common::*;
-use tally_v1_world_sketch::fs_replay::TracedFs;
+use tally_v1_world_sketch::fs_replay::{TracedFs, load_real_git_commit_dag};
 use tally_v1_world_sketch::mem_world::{MachineId, MemWorld, WorldAction};
 use tally_v1_world_sketch::model::{
     AckLoosenedGate, Boundary, CommitSnapshot, FaultMode, GateCheckInput, Obligation, PlaneARecord,
@@ -39,7 +39,7 @@ fn store(rs: &[&PlaneARecord]) -> Vec<StoredRecord> {
 }
 
 fn only_head(rs: &[&PlaneARecord], tree: &BTreeMap<String, Vec<u8>>) -> Vec<VerifyFailure> {
-    let c = CommitSnapshot { records: store(rs) };
+    let c = CommitSnapshot::single(store(rs));
     verify_range(&[c], &[], tree, FaultMode::None).failures
 }
 
@@ -71,7 +71,7 @@ fn repair_does_not_bring_a_refuted_claim_back() {
                 machine: L,
                 record_idx: idx,
             },
-            WorldAction::RepairCorrupt(L),
+            repair(L),
             gate_run(L, "unit"),
         ],
     );
@@ -145,19 +145,14 @@ fn green_again(w: &MemWorld, depth: u32, seen: &mut u32) -> bool {
         return false;
     }
     let mut verbs = vec![
-        WorldAction::RepairCorrupt(L),
+        repair(L),
         WorldAction::Push(L),
         WorldAction::Pull(L),
         claim(L, "n"),
     ];
     for i in 0..stored(w, L).len() {
         verbs.push(refute(L, i));
-        verbs.push(WorldAction::SupersedeClaim {
-            machine: L,
-            target_idx: i,
-            summary: "s".into(),
-            pin_path: Some(LIB.into()),
-        });
+        verbs.push(supersede(L, i, Some("gone for good")));
     }
     verbs.into_iter().any(|v| {
         let mut n = w.clone();
@@ -246,7 +241,7 @@ fn the_two_repairs_agree_on_a_deleted_committed_record() {
                 machine: L,
                 record_idx: 0,
             },
-            WorldAction::RepairCorrupt(L),
+            repair(L),
         ],
     );
     let tmp = tempfile::TempDir::new().expect("tmp");
@@ -309,21 +304,7 @@ fn verify_range_is_green_over_an_ordinary_merge() {
     git(d, &["add", "-A"]);
     git(d, &["commit", "-qm", "l"]);
     git(d, &["merge", "-q", "--no-edit", "space"]);
-    let commits: Vec<CommitSnapshot> = git(d, &["rev-list", "--topo-order", "--reverse", "HEAD"])
-        .lines()
-        .map(|c| {
-            let names = git(d, &["ls-tree", "-r", "--name-only", c, ".tally/records"]);
-            let records = names
-                .lines()
-                .map(|n| StoredRecord {
-                    filename: n.rsplit('/').next().expect("name").into(),
-                    record: serde_json::from_str(&git(d, &["show", &format!("{c}:{n}")]))
-                        .expect("json"),
-                })
-                .collect();
-            CommitSnapshot { records }
-        })
-        .collect();
+    let commits = load_real_git_commit_dag(d).expect("dag");
     assert_eq!(commits.len(), 4);
     let v = verify_range(&commits, &[], &BTreeMap::new(), FaultMode::None);
     assert!(v.ok, "no record was ever deleted: {:?}", v.failures);
@@ -474,7 +455,7 @@ fn the_gate_asks_the_same_standing_as_the_relational_model() {
     assert!(!allowed(&g), "the model refuses, the world admits: {g:?}");
 }
 
-/// claim <- r1 <- r2 <- r3. In the model r1 is out as soon as r2 is fresh, so the claim is `SYes`.
+/// claim <- r1 <- r2 <- r3. At 20268429 the model said `SYes`.
 #[test]
 fn model_and_world_agree_on_three_refutations_in_a_row() {
     let c = rec(RecordKind::Claim, "c", &[], vec![]);
@@ -482,7 +463,8 @@ fn model_and_world_agree_on_three_refutations_in_a_row() {
     let r2 = rec(RecordKind::Refutation, "2", &[&r1], vec![]);
     let r3 = rec(RecordKind::Refutation, "3", &[&r2], vec![]);
     let ev = eval_dag(&[c.clone(), r1, r2, r3], &BTreeMap::new());
-    assert_eq!(ev[&c.id].standing, Standing::Yes, "world, then model");
+    // The model now says the same: `RefutationStands` holds for r1.
+    assert_eq!(ev[&c.id].standing, Standing::No, "world, then model");
 }
 
 // ---- runs
@@ -652,4 +634,75 @@ fn a_damaged_and_deleted_record_is_not_called_a_loss_by_the_tool() {
     assert!(!verify(&w, S).ok, "verify does refuse the deletion");
     let seen = w.check_invariants(FaultMode::None, &mut Default::default());
     assert!(seen.is_ok(), "{seen:?}");
+}
+
+// ---- c347493: what the model says and the world does not, and the two readers of history
+
+/// The relational model lets a refutation with a stale pin retire a claim. The charter asks for `Yes`.
+#[test]
+fn a_stale_refutation_does_not_retire_a_claim() {
+    let tree = BTreeMap::from([(
+        String::from(LIB),
+        b"pub fn answer() -> u32 { 43 }\n".to_vec(),
+    )]);
+    let pin = || SlicePin::from_live(LIB, OLD, 0, 28).unwrap();
+    let c = rec(RecordKind::Claim, "c", &[], vec![pin()]);
+    let r = rec(RecordKind::Refutation, "r", &[&c], vec![pin()]);
+    assert!(!only_head(&[&c, &r], &tree).is_empty());
+}
+
+/// A damaged record was committed and then repaired. The world reports it, the reader of real history
+/// leaves it out and says nothing.
+#[test]
+fn the_reader_of_real_history_reports_a_damaged_record() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let d = tmp.path();
+    let a = rec(RecordKind::Claim, "a", &[], vec![]);
+    repo_with(d, &[&a]);
+    let bad = d.join(".tally/records/half.json");
+    fs::write(&bad, "{\"half").unwrap();
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "damaged"]);
+    let dag = load_real_git_commit_dag(d).expect("dag");
+    let verdict = verify_range(&dag, &[], &BTreeMap::new(), FaultMode::None);
+    assert!(
+        !verdict.ok,
+        "the head commit holds a file that is no record, verify_range over real history is green"
+    );
+}
+
+/// The same damage, taken out again by a later commit of the range. The folder on disk is clean.
+#[test]
+fn damage_inside_the_range_is_reported_after_it_was_removed() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let d = tmp.path();
+    let a = rec(RecordKind::Claim, "a", &[], vec![]);
+    repo_with(d, &[&a]);
+    let bad = d.join(".tally/records/half.json");
+    fs::write(&bad, "{\"half").unwrap();
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "damaged"]);
+    fs::remove_file(&bad).unwrap();
+    git(d, &["add", "-A"]);
+    git(d, &["commit", "-qm", "removed"]);
+    let (_, corrupt) = TracedFs::default()
+        .read_records_and_corrupt("verify", d)
+        .unwrap();
+    let dag = load_real_git_commit_dag(d).expect("dag");
+    assert_eq!(dag.len(), 3, "set-up");
+    assert!(
+        !verify_range(&dag, &corrupt, &BTreeMap::new(), FaultMode::None).ok,
+        "a damaged record lies in the range, verify is green"
+    );
+}
+
+/// A lost record is put aside. No verb of the charter acknowledges it, so nothing ends the red.
+#[test]
+fn a_quarantined_loss_can_be_acknowledged() {
+    let mut w = world(vec![claim(L, "a"), claim(L, "b")]);
+    let key = w.laptop.records.keys().next().expect("record").clone();
+    w.laptop.records.insert(key, "{\"half".into());
+    apply(&mut w, vec![repair(L)]);
+    let mut seen = 0;
+    assert!(green_again(&w, 4, &mut seen), "red in all {seen} states");
 }

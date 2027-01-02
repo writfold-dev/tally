@@ -209,19 +209,10 @@ fn some_verbs_make_verify_pass(w: &MemWorld, depth: u32, seen: &mut u32) -> bool
     if depth == 0 {
         return false;
     }
-    let mut verbs = vec![
-        WorldAction::RepairCorrupt(L),
-        claim(L, "c"),
-        gate_run(L, "unit"),
-    ];
+    let mut verbs = vec![repair(L), claim(L, "c"), gate_run(L, "unit")];
     for target_idx in 0..w.laptop.records.len() {
         verbs.push(refute(L, target_idx));
-        verbs.push(WorldAction::SupersedeClaim {
-            machine: L,
-            target_idx,
-            summary: "s".into(),
-            pin_path: Some(LIB.into()),
-        });
+        verbs.push(supersede(L, target_idx, None));
     }
     for op in [RunOp::Start, RunOp::Checkpoint, RunOp::Close] {
         verbs.push(WorldAction::AppendRunOp {

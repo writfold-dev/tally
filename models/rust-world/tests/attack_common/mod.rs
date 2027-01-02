@@ -32,6 +32,24 @@ pub fn refute(machine: MachineId, target_idx: usize) -> WorldAction {
     }
 }
 
+pub fn repair(machine: MachineId) -> WorldAction {
+    WorldAction::RepairCorrupt {
+        machine,
+        crash: None,
+    }
+}
+
+pub fn supersede(machine: MachineId, target_idx: usize, reason: Option<&str>) -> WorldAction {
+    WorldAction::SupersedeClaim {
+        machine,
+        target_idx,
+        summary: "s".into(),
+        pin_path: Some(LIB.into()),
+        supersede_reason: reason.map(String::from),
+        crash: None,
+    }
+}
+
 pub fn gate_run(machine: MachineId, id: &str) -> WorldAction {
     WorldAction::GateRun {
         machine,
@@ -70,11 +88,12 @@ pub fn records(w: &MemWorld, m: MachineId) -> Vec<PlaneARecord> {
     stored(w, m).into_iter().map(|s| s.record).collect()
 }
 
-/// Every commit of origin, then the working tree: the range that the world judges.
+/// The commits that this clone has, then the working tree: the range that the world judges.
 pub fn verify(w: &MemWorld, m: MachineId) -> VerifyVerdict {
     let (head, mut corrupt) = w.load_stored_and_corrupt(m, FaultMode::None);
     let mut commits = Vec::new();
-    for c in &w.origin.commits {
+    let synced = w.clone_ref(m).synced_origin_commit;
+    for c in &w.origin.commits[..=synced] {
         let mut records = Vec::new();
         for (filename, json) in &c.records {
             match serde_json::from_str(json) {
@@ -85,9 +104,13 @@ pub fn verify(w: &MemWorld, m: MachineId) -> VerifyVerdict {
                 Err(_) => corrupt.push(filename.clone()),
             }
         }
-        commits.push(CommitSnapshot { records });
+        commits.push(CommitSnapshot::node(
+            format!("c{}", c.id),
+            c.parents.iter().map(|p| format!("c{p}")).collect(),
+            records,
+        ));
     }
-    commits.push(CommitSnapshot { records: head });
+    commits.push(CommitSnapshot::node("wt", vec![format!("c{synced}")], head));
     verify_range(
         &commits,
         &corrupt,
@@ -101,7 +124,10 @@ pub fn gate_with(w: &MemWorld, m: MachineId, acks: &[AckLoosenedGate]) -> GateAd
     admit_boundary(&GateCheckInput {
         changed_paths: &BTreeSet::from([String::from(LIB)]),
         boundary: Boundary::Mutate,
-        base_obligations: &w.origin.commits[0].obligations,
+        base_obligations: &w
+            .origin
+            .commit_by_id(w.clone_ref(m).base_commit_id)
+            .obligations,
         head_obligations: &w.clone_ref(m).head_obligations,
         acks,
         stored_records: &stored,

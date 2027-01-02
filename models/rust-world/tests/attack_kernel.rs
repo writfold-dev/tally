@@ -108,9 +108,7 @@ fn a_record_cut_inside_a_letter_is_reported_as_corrupt() {
 fn deletion_inside_the_judged_range_is_noticed() {
     let w = world(vec![claim(L, "a"), claim(L, "b")]);
     let both: Vec<StoredRecord> = stored(&w, L);
-    let c = |records: &[StoredRecord]| CommitSnapshot {
-        records: records.to_vec(),
-    };
+    let c = |records: &[StoredRecord]| CommitSnapshot::single(records.to_vec());
     let range = [c(&[]), c(&both), c(&both[1..])];
     assert!(
         !verify_range(&range, &[], &w.laptop.tree_files, FaultMode::None).ok,

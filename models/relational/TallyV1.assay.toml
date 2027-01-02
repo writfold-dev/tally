@@ -3,6 +3,7 @@ outside_actor_steps = [
   "OutsideEditFile",
   "OutsideShiftSlice",
   "OutsideDeleteFile",
+  "OutsideDropHeadGate",
   "OutsideTamperRecord",
   "OutsideDropRecord",
 ]
@@ -20,8 +21,13 @@ mechanism_preds = ["AppendRecord", "VerifyRange"]
 
 [checks.O2_GateAdmissionSound]
 protected_pred = "some World.admitted"
-outside_move = "some p: Path, h: BlobHash | OutsideEditFile[p, h]"
+outside_move = "some g: Gate | OutsideDropHeadGate[g]"
 mechanism_preds = ["RunGate", "GateCheck"]
+
+[checks.O3_RunMergeDeterministic]
+protected_pred = "some World.closedHead"
+outside_move = "some r: Record | AppendRecord[r]"
+mechanism_preds = ["PublishRunClosed"]
 
 [[charter]]
 id = "AppendRecord"
@@ -46,3 +52,9 @@ id = "GateCheck"
 kind = "clause"
 ground_kind = "check"
 ground_name = "O2_GateAdmissionSound"
+
+[[charter]]
+id = "PublishRunClosed"
+kind = "clause"
+ground_kind = "check"
+ground_name = "O3_RunMergeDeterministic"

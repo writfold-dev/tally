@@ -1,13 +1,14 @@
 //! Exhaustive bounded BFS explorer over `MemWorld` (`W3`/`W7`).
 //!
 //! Includes `SIGKILL` mid-write, rotating ephemeral `space_machine` vanish+respawn,
-//! concurrent laptop/space conflict-free merges, file edits/shifts/deletions,
-//! tampering, and record drops directly inside the BFS state graph.
+//! concurrent laptop/space conflict-free merges, base-gate loosening in-tree,
+//! concurrent `RunClose` + `RunCheckpoint` reconciliation, corrupt final files,
+//! file edits, tampering, and record drops directly inside the BFS state graph.
 
 use std::collections::{BTreeSet, VecDeque};
 
 use crate::mem_world::{MachineId, MemWorld, StepEvents, WorldAction};
-use crate::model::FaultMode;
+use crate::model::{FaultMode, RunOp};
 
 #[derive(Debug, Clone, Copy)]
 pub struct BfsConfig {
@@ -22,6 +23,8 @@ pub struct BfsReport {
     pub sigkill_transitions: usize,
     pub vanish_transitions: usize,
     pub conflict_free_merges: usize,
+    pub loosened_gate_transitions: usize,
+    pub run_needs_reconcile_states: usize,
     pub exhausted: bool,
     pub violation: Option<String>,
 }
@@ -47,13 +50,14 @@ impl BfsReport {
             self.vanish_transitions > 0,
             "BFS must explore ephemeral space_machine vanish+respawn transitions"
         );
+        assert!(
+            self.loosened_gate_transitions > 0,
+            "BFS must explore in-tree base-gate loosening transitions"
+        );
     }
 }
 
 /// Finite action alphabet for exhaustive bounded BFS.
-///
-/// Covers laptop + space concurrent writes, `SIGKILL` mid-write, push/pull merge,
-/// ephemeral space-machine vanish+respawn, file edit/delete, tamper, drop, and gate run.
 fn bfs_alphabet(state: &MemWorld) -> Vec<WorldAction> {
     let mut actions = Vec::new();
     let cap_recs = 2usize;
@@ -71,6 +75,11 @@ fn bfs_alphabet(state: &MemWorld) -> Vec<WorldAction> {
             pin_path: None,
             sigkill_mid_write: true,
         });
+        actions.push(WorldAction::AppendRunOp {
+            machine: MachineId::Laptop,
+            run_id: String::from("r1"),
+            op: RunOp::Close,
+        });
     }
     if state.space.records.len() < cap_recs {
         actions.push(WorldAction::AppendClaim {
@@ -78,6 +87,11 @@ fn bfs_alphabet(state: &MemWorld) -> Vec<WorldAction> {
             summary: String::from("space-claim"),
             pin_path: Some(String::from("src/lib.rs")),
             sigkill_mid_write: false,
+        });
+        actions.push(WorldAction::AppendRunOp {
+            machine: MachineId::Space,
+            run_id: String::from("r1"),
+            op: RunOp::Checkpoint,
         });
     }
     actions.push(WorldAction::Push(MachineId::Laptop));
@@ -88,6 +102,10 @@ fn bfs_alphabet(state: &MemWorld) -> Vec<WorldAction> {
         machine: MachineId::Laptop,
         path: String::from("src/lib.rs"),
         new_bytes: b"pub fn answer() -> u32 { 99 }\n".to_vec(),
+    });
+    actions.push(WorldAction::LoosenHeadGate {
+        machine: MachineId::Laptop,
+        gate_id: String::from("unit"),
     });
     actions.push(WorldAction::GateRun {
         machine: MachineId::Laptop,
@@ -106,6 +124,10 @@ fn bfs_alphabet(state: &MemWorld) -> Vec<WorldAction> {
             machine: MachineId::Laptop,
             record_idx: 0,
         });
+        actions.push(WorldAction::CorruptFinalFile {
+            machine: MachineId::Laptop,
+            record_idx: 0,
+        });
     }
     if !state.origin.records.is_empty() {
         actions.push(WorldAction::DropBaseRecord {
@@ -116,8 +138,6 @@ fn bfs_alphabet(state: &MemWorld) -> Vec<WorldAction> {
     actions
 }
 
-/// Normalize sequence numbers & epoch counters for compact BFS deduplication while
-/// preserving every observable semantic difference.
 fn state_fingerprint(w: &MemWorld) -> (MemWorld, u64) {
     let mut norm = w.clone();
     norm.next_seq = 0;
@@ -140,6 +160,8 @@ pub fn run_bounded_bfs(cfg: BfsConfig, fault: FaultMode) -> BfsReport {
         sigkill_transitions: 0,
         vanish_transitions: 0,
         conflict_free_merges: 0,
+        loosened_gate_transitions: 0,
+        run_needs_reconcile_states: 0,
         exhausted: true,
         violation: None,
     };
@@ -150,6 +172,9 @@ pub fn run_bounded_bfs(cfg: BfsConfig, fault: FaultMode) -> BfsReport {
         if let Err(err) = state.check_invariants(fault, &mut ev) {
             report.violation = Some(err);
             return report;
+        }
+        if ev.run_needs_reconcile > 0 {
+            report.run_needs_reconcile_states += 1;
         }
         if depth >= cfg.max_depth {
             continue;
@@ -166,6 +191,9 @@ pub fn run_bounded_bfs(cfg: BfsConfig, fault: FaultMode) -> BfsReport {
             }
             if step_ev.conflict_free_merge > 0 {
                 report.conflict_free_merges += 1;
+            }
+            if step_ev.loosened_gate_injected > 0 {
+                report.loosened_gate_transitions += 1;
             }
 
             let fp = state_fingerprint(&next);

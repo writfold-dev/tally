@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{
     Boundary, EvaluatedRecord, FaultMode, GateAdmission, GateReceiptData, Obligation, PinStatus,
-    PlaneARecord, RecordKind, SlicePin, Standing, admit_boundary, compute_impact,
-    compute_mounted_digest, compute_record_id, eval_dag, evaluate_pin, project_packet,
-    verify_range,
+    PlaneARecord, RecordKind, RunEventData, RunOp, RunStatus, SlicePin, Standing, admit_boundary,
+    compute_impact, compute_mounted_digest, compute_record_id, detect_loosened_gates, eval_dag,
+    eval_run_status, evaluate_pin, project_packet, verify_range,
 };
 
 /// Which clone executes an action.
@@ -26,8 +26,8 @@ pub struct OriginRepo {
     pub records: BTreeMap<String, String>,
     /// Committed source tree files.
     pub tree_files: BTreeMap<String, Vec<u8>>,
-    /// Plain Git-reviewed single-closure $M$ obligations (`.tally/gates/*.toml`).
-    pub obligations: Vec<Obligation>,
+    /// Base-commit `.tally/gates/*.toml` obligations (base anchor for `impact` and `gate check`).
+    pub base_obligations: Vec<Obligation>,
 }
 
 /// Local clone state on one machine (`laptop` or rotating ephemeral `space_machine`).
@@ -36,12 +36,14 @@ pub struct CloneState {
     pub initialized: bool,
     /// Generation counter for ephemeral space machines (increments on every vanish+respawn).
     pub epoch: u32,
-    /// Local `.tally/records/<id>.json` files.
+    /// Local `.tally/records/<id>.json` files (may include tampered or truncated final files).
     pub records: BTreeMap<String, String>,
-    /// Leftover `.tmp-*` crash debris files from `SIGKILL` mid-write (must be ignored by readers).
+    /// Leftover `.tmp-*` crash debris files from `SIGKILL` mid-write (ignored by all readers).
     pub tmp_debris: BTreeSet<String>,
     /// Local working tree source files.
     pub tree_files: BTreeMap<String, Vec<u8>>,
+    /// Local working tree `.tally/gates/*.toml` obligations (editable by candidate!).
+    pub head_obligations: Vec<Obligation>,
     /// Strictly ephemeral rebuildable cache (wiped on vanish; deleting changes zero answers).
     pub ephemeral_overlay_count: usize,
     /// Only used by `FaultMode::StoreRecordOnlyInLocalCache` mutant (never pushed to origin!).
@@ -56,6 +58,7 @@ impl CloneState {
             records: origin.records.clone(),
             tmp_debris: BTreeSet::new(),
             tree_files: origin.tree_files.clone(),
+            head_obligations: origin.base_obligations.clone(),
             ephemeral_overlay_count: 0,
             mutant_local_only_records: BTreeMap::new(),
         }
@@ -70,10 +73,10 @@ pub struct MemWorld {
     pub space: CloneState,
     /// Ground-truth set of record IDs that were cleanly created and pushed to `origin`.
     pub pushed_clean_ids: BTreeSet<String>,
-    /// Ground-truth set of record IDs tampered on disk by an adversary (per machine).
+    /// Ground-truth set of tampered or truncated-final record keys per machine.
     pub laptop_tampered: BTreeSet<String>,
     pub space_tampered: BTreeSet<String>,
-    /// Ground-truth set of base record IDs dropped from disk by an adversary (per machine).
+    /// Ground-truth set of base record IDs dropped from disk per machine.
     pub laptop_dropped_base: BTreeSet<String>,
     pub space_dropped_base: BTreeSet<String>,
     /// Monotonic logical sequence counter.
@@ -90,6 +93,11 @@ pub enum WorldAction {
         pin_path: Option<String>,
         sigkill_mid_write: bool,
     },
+    AppendRunOp {
+        machine: MachineId,
+        run_id: String,
+        op: RunOp,
+    },
     AppendRefutation {
         machine: MachineId,
         target_idx: usize,
@@ -100,6 +108,11 @@ pub enum WorldAction {
         gate_id: String,
         neg_ctrl_refused: bool,
         fake_unsigned_hermetic: bool,
+    },
+    /// Candidate edits `.tally/gates/*.toml` in-tree to drop a base obligation!
+    LoosenHeadGate {
+        machine: MachineId,
+        gate_id: String,
     },
     Push(MachineId),
     Pull(MachineId),
@@ -123,6 +136,11 @@ pub enum WorldAction {
         machine: MachineId,
         record_idx: usize,
     },
+    /// Writes truncated/corrupt bytes to a final `.tally/records/<id>.json` path (AS2).
+    CorruptFinalFile {
+        machine: MachineId,
+        record_idx: usize,
+    },
     DropBaseRecord {
         machine: MachineId,
         record_idx: usize,
@@ -136,6 +154,8 @@ pub struct StepEvents {
     pub sigkill_debris_created: u32,
     pub ephemeral_vanish_respawn: u32,
     pub tamper_or_drop_injected: u32,
+    pub loosened_gate_injected: u32,
+    pub run_needs_reconcile: u32,
     pub saw_pin_ok: u32,
     pub saw_pin_moved: u32,
     pub saw_pin_stale: u32,
@@ -159,6 +179,12 @@ impl StepEvents {
         self.tamper_or_drop_injected = self
             .tamper_or_drop_injected
             .saturating_add(other.tamper_or_drop_injected);
+        self.loosened_gate_injected = self
+            .loosened_gate_injected
+            .saturating_add(other.loosened_gate_injected);
+        self.run_needs_reconcile = self
+            .run_needs_reconcile
+            .saturating_add(other.run_needs_reconcile);
         self.saw_pin_ok = self.saw_pin_ok.saturating_add(other.saw_pin_ok);
         self.saw_pin_moved = self.saw_pin_moved.saturating_add(other.saw_pin_moved);
         self.saw_pin_stale = self.saw_pin_stale.saturating_add(other.saw_pin_stale);
@@ -170,7 +196,7 @@ impl StepEvents {
 }
 
 impl MemWorld {
-    /// Create a fresh repository with one tracked file (`src/lib.rs`) and one obligation (`unit`).
+    /// Create a fresh repository with one tracked file (`src/lib.rs`) and one base obligation (`unit`).
     pub fn initial() -> Self {
         let mut tree_files = BTreeMap::new();
         tree_files.insert(
@@ -179,7 +205,7 @@ impl MemWorld {
         );
         let mut mount_paths = BTreeSet::new();
         mount_paths.insert(String::from("src/lib.rs"));
-        let obligations = vec![Obligation {
+        let base_obligations = vec![Obligation {
             id: String::from("unit"),
             boundary: Boundary::Mutate,
             mount_paths,
@@ -188,7 +214,7 @@ impl MemWorld {
         let origin = OriginRepo {
             records: BTreeMap::new(),
             tree_files,
-            obligations,
+            base_obligations,
         };
         let laptop = CloneState::from_origin(&origin, 0);
         let space = CloneState::from_origin(&origin, 1);
@@ -233,26 +259,33 @@ impl MemWorld {
         }
     }
 
-    /// Parse all valid `.tally/records/<id>.json` files on `m` (strictly ignoring `.tmp-*` debris).
-    pub fn load_records(&self, m: MachineId, fault: FaultMode) -> Vec<PlaneARecord> {
+    /// Load valid records AND collect any truncated/corrupt final `.json` filenames (AS2).
+    /// Strictly ignores `.tmp-*` crash debris.
+    pub fn load_records_and_corrupt(
+        &self,
+        m: MachineId,
+        fault: FaultMode,
+    ) -> (Vec<PlaneARecord>, Vec<String>) {
         let st = self.clone_ref(m);
-        let mut out = Vec::new();
+        let mut records = Vec::new();
+        let mut corrupt = Vec::new();
         for (fname, json) in &st.records {
             if fname.starts_with(".tmp-") {
                 continue;
             }
-            if let Ok(rec) = serde_json::from_str::<PlaneARecord>(json) {
-                out.push(rec);
+            match serde_json::from_str::<PlaneARecord>(json) {
+                Ok(rec) => records.push(rec),
+                Err(_) => corrupt.push(fname.clone()),
             }
         }
         if fault == FaultMode::StoreRecordOnlyInLocalCache {
             for json in st.mutant_local_only_records.values() {
                 if let Ok(rec) = serde_json::from_str::<PlaneARecord>(json) {
-                    out.push(rec);
+                    records.push(rec);
                 }
             }
         }
-        out
+        (records, corrupt)
     }
 
     pub fn load_origin_records(&self) -> Vec<PlaneARecord> {
@@ -275,16 +308,19 @@ impl MemWorld {
                 summary,
                 pin_path,
                 sigkill_mid_write,
-            } => {
-                self.apply_append_claim(
-                    machine,
-                    summary,
-                    pin_path,
-                    sigkill_mid_write,
-                    fault,
-                    &mut ev,
-                );
-            }
+            } => self.apply_append_claim(
+                machine,
+                summary,
+                pin_path,
+                sigkill_mid_write,
+                fault,
+                &mut ev,
+            ),
+            WorldAction::AppendRunOp {
+                machine,
+                run_id,
+                op,
+            } => self.apply_append_run_op(machine, run_id, op, fault),
             WorldAction::AppendRefutation {
                 machine,
                 target_idx,
@@ -296,6 +332,14 @@ impl MemWorld {
                 neg_ctrl_refused,
                 fake_unsigned_hermetic,
             } => self.apply_gate_run(machine, gate_id, neg_ctrl_refused, fake_unsigned_hermetic),
+            WorldAction::LoosenHeadGate { machine, gate_id } => {
+                let st = self.clone_mut(machine);
+                let before = st.head_obligations.len();
+                st.head_obligations.retain(|o| o.id != gate_id);
+                if st.head_obligations.len() < before {
+                    ev.loosened_gate_injected = 1;
+                }
+            }
             WorldAction::Push(machine) => self.apply_push(machine, fault, &mut ev),
             WorldAction::Pull(machine) => self.apply_pull(machine, &mut ev),
             WorldAction::VanishAndRespawnSpace => {
@@ -330,6 +374,10 @@ impl MemWorld {
                 machine,
                 record_idx,
             } => self.apply_tamper(machine, record_idx, &mut ev),
+            WorldAction::CorruptFinalFile {
+                machine,
+                record_idx,
+            } => self.apply_corrupt_final_file(machine, record_idx, &mut ev),
             WorldAction::DropBaseRecord {
                 machine,
                 record_idx,
@@ -364,7 +412,7 @@ impl MemWorld {
         {
             pins.push(pin);
         }
-        let rec = PlaneARecord::build(RecordKind::Claim, summary, "", vec![], pins, seq, None);
+        let rec = PlaneARecord::build(RecordKind::Claim, summary, "", vec![], pins, seq);
         let fname = format!("{}.json", rec.id);
         if let Ok(json) = serde_json::to_string(&rec) {
             if fault == FaultMode::StoreRecordOnlyInLocalCache {
@@ -372,6 +420,39 @@ impl MemWorld {
             } else {
                 st.records.insert(fname, json);
             }
+            st.ephemeral_overlay_count = st.records.len();
+        }
+    }
+
+    fn apply_append_run_op(
+        &mut self,
+        machine: MachineId,
+        run_id: String,
+        op: RunOp,
+        fault: FaultMode,
+    ) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let (existing, _) = self.load_records_and_corrupt(machine, fault);
+        let parents: Vec<String> = existing
+            .iter()
+            .filter(|r| r.run_event.as_ref().is_some_and(|re| re.run_id == run_id))
+            .map(|r| r.id.clone())
+            .collect();
+        let rec = PlaneARecord::build(
+            RecordKind::Run,
+            format!("run:{op:?}:{run_id}"),
+            "",
+            parents,
+            vec![],
+            seq,
+        )
+        .with_run_event(RunEventData { run_id, op });
+        let fname = format!("{}.json", rec.id);
+        if let Ok(json) = serde_json::to_string(&rec) {
+            let st = self.clone_mut(machine);
+            st.initialized = true;
+            st.records.insert(fname, json);
             st.ephemeral_overlay_count = st.records.len();
         }
     }
@@ -385,7 +466,7 @@ impl MemWorld {
     ) {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
-        let existing = self.load_records(machine, fault);
+        let (existing, _) = self.load_records_and_corrupt(machine, fault);
         if existing.is_empty() {
             return;
         }
@@ -397,7 +478,6 @@ impl MemWorld {
             vec![target.id.clone()],
             vec![],
             seq,
-            None,
         );
         let fname = format!("{}.json", rec.id);
         if let Ok(json) = serde_json::to_string(&rec) {
@@ -419,7 +499,7 @@ impl MemWorld {
         self.next_seq = self.next_seq.saturating_add(1);
         let Some(ob) = self
             .origin
-            .obligations
+            .base_obligations
             .iter()
             .find(|o| o.id == gate_id)
             .cloned()
@@ -446,8 +526,8 @@ impl MemWorld {
             vec![],
             vec![],
             seq,
-            Some(receipt),
-        );
+        )
+        .with_gate_receipt(receipt);
         let fname = format!("{}.json", rec.id);
         if let Ok(json) = serde_json::to_string(&rec) {
             let st_mut = self.clone_mut(machine);
@@ -547,18 +627,37 @@ impl MemWorld {
         }
     }
 
+    fn apply_corrupt_final_file(
+        &mut self,
+        machine: MachineId,
+        record_idx: usize,
+        ev: &mut StepEvents,
+    ) {
+        let keys: Vec<String> = self.clone_ref(machine).records.keys().cloned().collect();
+        if keys.is_empty() {
+            return;
+        }
+        let key = keys[record_idx % keys.len()].clone();
+        self.clone_mut(machine)
+            .records
+            .insert(key.clone(), String::from("{\"truncated_half_written"));
+        self.tampered_mut(machine).insert(key);
+        ev.tamper_or_drop_injected = 1;
+    }
+
     fn apply_drop_base(&mut self, machine: MachineId, record_idx: usize, ev: &mut StepEvents) {
         let base_keys: Vec<String> = self.origin.records.keys().cloned().collect();
         if base_keys.is_empty() {
             return;
         }
         let key = base_keys[record_idx % base_keys.len()].clone();
-        if let Some(removed_json) = self.clone_mut(machine).records.remove(&key)
-            && let Ok(rec) = serde_json::from_str::<PlaneARecord>(&removed_json)
-        {
-            self.tampered_mut(machine).remove(&rec.id);
-            self.dropped_mut(machine).insert(rec.id);
-            ev.tamper_or_drop_injected = 1;
+        if let Some(removed_json) = self.clone_mut(machine).records.remove(&key) {
+            self.tampered_mut(machine).remove(&key);
+            if let Ok(rec) = serde_json::from_str::<PlaneARecord>(&removed_json) {
+                self.tampered_mut(machine).remove(&rec.id);
+                self.dropped_mut(machine).insert(rec.id);
+                ev.tamper_or_drop_injected = 1;
+            }
         }
     }
 
@@ -571,6 +670,20 @@ impl MemWorld {
         let origin_recs = self.load_origin_records();
         for machine in [MachineId::Laptop, MachineId::Space] {
             self.check_machine_invariants(machine, &origin_recs, fault, events)?;
+        }
+
+        // O3: run join-semilattice order-independence & commutativity on merged origin records.
+        let mut rev_origin = origin_recs.clone();
+        rev_origin.reverse();
+        let st_fwd = eval_run_status(&origin_recs, "r1");
+        let st_rev = eval_run_status(&rev_origin, "r1");
+        if st_fwd != st_rev {
+            return Err(format!(
+                "O3 violation: eval_run_status not order-independent ({st_fwd:?} != {st_rev:?})"
+            ));
+        }
+        if matches!(st_fwd, RunStatus::NeedsReconcile { .. }) {
+            events.run_needs_reconcile = 1;
         }
 
         for pushed_id in &self.pushed_clean_ids {
@@ -606,7 +719,7 @@ impl MemWorld {
         events: &mut StepEvents,
     ) -> Result<(), String> {
         let st = self.clone_ref(machine);
-        let head_recs = self.load_records(machine, fault);
+        let (head_recs, corrupt_files) = self.load_records_and_corrupt(machine, fault);
         let tampered = match machine {
             MachineId::Laptop => &self.laptop_tampered,
             MachineId::Space => &self.space_tampered,
@@ -616,16 +729,29 @@ impl MemWorld {
             MachineId::Space => &self.space_dropped_base,
         };
 
-        let verdict = verify_range(origin_recs, &head_recs, &st.tree_files, fault);
-        if !tampered.is_empty() && verdict.ok {
+        let verdict = verify_range(
+            origin_recs,
+            &head_recs,
+            &corrupt_files,
+            &st.tree_files,
+            fault,
+        );
+        if (!tampered.is_empty() || !corrupt_files.is_empty()) && verdict.ok {
             return Err(format!(
-                "O1 violation on {machine:?}: verify_range accepted tampered records {tampered:?}"
+                "O1 violation on {machine:?}: verify_range accepted tampered/corrupt records {tampered:?}"
             ));
         }
         if !dropped.is_empty() && verdict.ok {
             return Err(format!(
                 "O1 violation on {machine:?}: verify_range accepted dropped base records {dropped:?}"
             ));
+        }
+
+        if matches!(
+            eval_run_status(&head_recs, "r1"),
+            RunStatus::NeedsReconcile { .. }
+        ) {
+            events.run_needs_reconcile = 1;
         }
 
         let evaluated = eval_dag(&head_recs, &st.tree_files);
@@ -646,7 +772,8 @@ impl MemWorld {
             &changed,
             Boundary::Mutate,
             &evaluated,
-            &self.origin.obligations,
+            &self.origin.base_obligations,
+            &st.head_obligations,
         );
         self.check_gate_invariant(machine, &changed, &head_recs, &evaluated, fault, events)?;
 
@@ -676,13 +803,21 @@ impl MemWorld {
         match admit_boundary(
             changed,
             Boundary::Mutate,
-            &self.origin.obligations,
+            &self.origin.base_obligations,
+            &st.head_obligations,
             evaluated,
             &st.tree_files,
             fault,
         ) {
             GateAdmission::Allow { .. } => {
                 events.gate_allowed = 1;
+                let loosened =
+                    detect_loosened_gates(&self.origin.base_obligations, &st.head_obligations);
+                if !loosened.is_empty() {
+                    return Err(format!(
+                        "O2 violation on {machine:?}: gate admitted despite loosened base gates {loosened:?}"
+                    ));
+                }
                 for ev in evaluated.values() {
                     for (pin, st_pin) in &ev.pin_statuses {
                         if pin.path == "src/lib.rs"
@@ -695,9 +830,11 @@ impl MemWorld {
                         }
                     }
                 }
-                let expected =
-                    compute_mounted_digest(&st.tree_files, &self.origin.obligations[0].mount_paths)
-                        .to_hex();
+                let expected = compute_mounted_digest(
+                    &st.tree_files,
+                    &self.origin.base_obligations[0].mount_paths,
+                )
+                .to_hex();
                 let genuine = head_recs.iter().any(|r| {
                     r.kind == RecordKind::Evidence
                         && compute_record_id(r).to_hex() == r.id

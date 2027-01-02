@@ -2,10 +2,12 @@
 //! - FIPS 180-4 SHA-256 content addressing and prefix-free canonical encoding
 //! - 4-way `SlicePin` staleness (`Ok`, `Moved`, `Stale`, `Gone`)
 //! - Monotone Kleene 3-valued DAG fixpoint (`Standing::{No, Unknown, Yes}`)
-//! - Honest `verify_range` (zero caller-supplied `RangeFacts`, zero unsigned `"hermetic"`)
-//! - Single-closure $M$ `impact` & `gate check` boundary admission
+//! - Commutative/associative/idempotent two-machine run-lifecycle join-semilattice (`eval_run_status`)
+//! - Honest `verify_range` (zero caller-supplied `RangeFacts`, zero unsigned `"hermetic"`,
+//!   explicitly flagging truncated/corrupt final `.json` files as tampered)
+//! - Base-anchored single-closure $M$ `impact` & `gate check` (`base ∪ head` + loosened-gate detection)
 //! - Deterministic byte-bounded handover `packet` projection
-//! - Single-switch `FaultMode` standing negative controls
+//! - Seven single-switch `FaultMode` standing negative controls
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,6 +34,8 @@ pub enum FaultMode {
     TrustUnsignedHermeticBypass,
     /// O2 mutant: ignore stale/gone pins on changed paths during `gate check`.
     IgnoreStalePinInGate,
+    /// O2 mutant: evaluate only `head` `.tally/gates/*.toml`, ignoring removed/loosened `base` gates.
+    EvaluateOnlyHeadGates,
     /// O3 mutant: store new records only in machine-local cache (lost on space-machine vanish).
     StoreRecordOnlyInLocalCache,
     /// O3 mutant: ignore `budget_bytes` when projecting handover packets.
@@ -273,6 +277,47 @@ impl RecordKind {
     }
 }
 
+/// Lifecycle operation for an immutable `RecordKind::Run` record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOp {
+    Start,
+    Checkpoint,
+    Close,
+}
+
+impl RunOp {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Start => 0,
+            Self::Checkpoint => 1,
+            Self::Close => 2,
+        }
+    }
+}
+
+/// Run lifecycle metadata attached to `RecordKind::Run` records.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunEventData {
+    pub run_id: String,
+    pub op: RunOp,
+}
+
+/// Deterministic merged status of a `run_id` across concurrent machines (O3 join-semilattice).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RunStatus {
+    Absent,
+    Started,
+    Active,
+    Closed,
+    /// Concurrent `Close` and `Checkpoint` exist without causal ordering; requires a follow-up
+    /// reconciling `Close` referencing both parents.
+    NeedsReconcile {
+        concurrent_checkpoints: BTreeSet<String>,
+    },
+}
+
 /// Four-way `SlicePin` referencing a byte slice in a tracked file.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -396,6 +441,8 @@ pub struct PlaneARecord {
     pub created_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_receipt: Option<GateReceiptData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_event: Option<RunEventData>,
 }
 
 impl PlaneARecord {
@@ -407,7 +454,6 @@ impl PlaneARecord {
         mut parents: Vec<String>,
         mut pins: Vec<SlicePin>,
         created_seq: u64,
-        gate_receipt: Option<GateReceiptData>,
     ) -> Self {
         parents.sort();
         parents.dedup();
@@ -422,10 +468,25 @@ impl PlaneARecord {
             parents,
             pins,
             created_seq,
-            gate_receipt,
+            gate_receipt: None,
+            run_event: None,
         };
         rec.id = compute_record_id(&rec).to_hex();
         rec
+    }
+
+    #[must_use]
+    pub fn with_gate_receipt(mut self, receipt: GateReceiptData) -> Self {
+        self.gate_receipt = Some(receipt);
+        self.id = compute_record_id(&self).to_hex();
+        self
+    }
+
+    #[must_use]
+    pub fn with_run_event(mut self, event: RunEventData) -> Self {
+        self.run_event = Some(event);
+        self.id = compute_record_id(&self).to_hex();
+        self
     }
 }
 
@@ -463,6 +524,15 @@ pub fn encode_canonical(rec: &PlaneARecord) -> Vec<u8> {
             buf.push(u8::from(gr.unsigned_hermetic_claim));
         }
     }
+
+    match &rec.run_event {
+        None => buf.push(0),
+        Some(re) => {
+            buf.push(1);
+            push_lp(&mut buf, re.run_id.as_bytes());
+            buf.push(re.op.tag());
+        }
+    }
     buf
 }
 
@@ -474,6 +544,78 @@ fn push_lp(buf: &mut Vec<u8>, bytes: &[u8]) {
 
 pub fn compute_record_id(rec: &PlaneARecord) -> Digest {
     sha256(&encode_canonical(rec))
+}
+
+/// Deterministic, order-independent, commutative/associative/idempotent run-status fold.
+///
+/// If a `Close` and a `Checkpoint` exist for `run_id` and the `Checkpoint` is NOT a causal
+/// ancestor (`parents*`) of any `Close`, returns `RunStatus::NeedsReconcile`.
+pub fn eval_run_status(records: &[PlaneARecord], run_id: &str) -> RunStatus {
+    let mut by_id: BTreeMap<String, &PlaneARecord> = BTreeMap::new();
+    for rec in records {
+        by_id.entry(rec.id.clone()).or_insert(rec);
+    }
+
+    let mut starts: BTreeSet<String> = BTreeSet::new();
+    let mut ckpts: BTreeSet<String> = BTreeSet::new();
+    let mut closes: BTreeSet<String> = BTreeSet::new();
+
+    for (id, rec) in &by_id {
+        if let Some(re) = &rec.run_event
+            && re.run_id == run_id
+        {
+            match re.op {
+                RunOp::Start => {
+                    starts.insert(id.clone());
+                }
+                RunOp::Checkpoint => {
+                    ckpts.insert(id.clone());
+                }
+                RunOp::Close => {
+                    closes.insert(id.clone());
+                }
+            }
+        }
+    }
+
+    if starts.is_empty() && ckpts.is_empty() && closes.is_empty() {
+        return RunStatus::Absent;
+    }
+    if closes.is_empty() {
+        return if ckpts.is_empty() {
+            RunStatus::Started
+        } else {
+            RunStatus::Active
+        };
+    }
+
+    // Compute transitive causal ancestors of all `Close` records.
+    let mut covered: BTreeSet<String> = BTreeSet::new();
+    let mut frontier: Vec<String> = closes.iter().cloned().collect();
+    while let Some(curr) = frontier.pop() {
+        if !covered.insert(curr.clone()) {
+            continue;
+        }
+        if let Some(rec) = by_id.get(&curr) {
+            for parent in &rec.parents {
+                if !covered.contains(parent) {
+                    frontier.push(parent.clone());
+                }
+            }
+        }
+    }
+
+    let concurrent_checkpoints: BTreeSet<String> = ckpts
+        .into_iter()
+        .filter(|ck| !covered.contains(ck))
+        .collect();
+    if concurrent_checkpoints.is_empty() {
+        RunStatus::Closed
+    } else {
+        RunStatus::NeedsReconcile {
+            concurrent_checkpoints,
+        }
+    }
 }
 
 /// Kleene 3-valued standing.
@@ -603,13 +745,35 @@ pub fn eval_dag(
 /// Specific refusal reason from honest `verify_range`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyFailure {
-    ContentHashMismatch { declared: String, computed: String },
-    DuplicateRecordId { id: String },
-    BaseRecordRemoved { id: String },
-    MissingParent { record_id: String, parent: String },
-    ParentCycle { record_id: String },
-    PinStale { record_id: String, path: String },
-    PinGone { record_id: String, path: String },
+    /// A final `.tally/records/<id>.json` file was truncated or failed JSON parsing (AS2 tamper).
+    CorruptRecordFile {
+        filename: String,
+    },
+    ContentHashMismatch {
+        declared: String,
+        computed: String,
+    },
+    DuplicateRecordId {
+        id: String,
+    },
+    BaseRecordRemoved {
+        id: String,
+    },
+    MissingParent {
+        record_id: String,
+        parent: String,
+    },
+    ParentCycle {
+        record_id: String,
+    },
+    PinStale {
+        record_id: String,
+        path: String,
+    },
+    PinGone {
+        record_id: String,
+        path: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -618,14 +782,22 @@ pub struct VerifyVerdict {
     pub failures: Vec<VerifyFailure>,
 }
 
-/// Honest `verify_range` computing all facts directly from raw records and live file bytes.
+/// Honest `verify_range` computing all facts directly from raw records, corrupt final filenames,
+/// and live file bytes.
 pub fn verify_range(
     base: &[PlaneARecord],
     head: &[PlaneARecord],
+    corrupt_final_files: &[String],
     tree_files: &BTreeMap<String, Vec<u8>>,
     fault: FaultMode,
 ) -> VerifyVerdict {
     let mut failures = Vec::new();
+    for fname in corrupt_final_files {
+        failures.push(VerifyFailure::CorruptRecordFile {
+            filename: fname.clone(),
+        });
+    }
+
     let mut seen_head: BTreeSet<String> = BTreeSet::new();
     let mut valid_head: BTreeMap<String, PlaneARecord> = BTreeMap::new();
 
@@ -734,6 +906,46 @@ pub struct Obligation {
     pub requires_negative_control: bool,
 }
 
+/// A `base` obligation removed or weakened in `head`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LoosenedGate {
+    pub gate_id: String,
+    pub reason: String,
+}
+
+/// Detect any `base` obligation removed, narrowed in `mount_paths`, or stripped of negative
+/// control requirements in `head`.
+pub fn detect_loosened_gates(base: &[Obligation], head: &[Obligation]) -> Vec<LoosenedGate> {
+    let mut out = Vec::new();
+    for b in base {
+        let matched = head
+            .iter()
+            .find(|h| h.id == b.id && h.boundary == b.boundary);
+        match matched {
+            None => out.push(LoosenedGate {
+                gate_id: b.id.clone(),
+                reason: String::from("removed-in-head"),
+            }),
+            Some(h) => {
+                if !b.mount_paths.is_subset(&h.mount_paths) {
+                    out.push(LoosenedGate {
+                        gate_id: b.id.clone(),
+                        reason: String::from("narrowed-mount-paths"),
+                    });
+                } else if b.requires_negative_control && !h.requires_negative_control {
+                    out.push(LoosenedGate {
+                        gate_id: b.id.clone(),
+                        reason: String::from("dropped-negative-control"),
+                    });
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Compute single-closure $M$ digest directly from live tree file bytes.
 pub fn compute_mounted_digest(
     tree_files: &BTreeMap<String, Vec<u8>>,
@@ -750,18 +962,20 @@ pub fn compute_mounted_digest(
     sha256(&buf)
 }
 
-/// Impact report for changed paths at a boundary.
+/// Impact report for changed paths at a boundary (base-anchored).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImpactReport {
     pub affected_records: BTreeSet<String>,
     pub owed_gates: Vec<String>,
+    pub loosened_gates: Vec<LoosenedGate>,
 }
 
 pub fn compute_impact(
     changed_paths: &BTreeSet<String>,
     boundary: Boundary,
     evaluated: &BTreeMap<String, EvaluatedRecord>,
-    obligations: &[Obligation],
+    base_obligations: &[Obligation],
+    head_obligations: &[Obligation],
 ) -> ImpactReport {
     let mut affected: BTreeSet<String> = BTreeSet::new();
     for (id, ev) in evaluated {
@@ -783,8 +997,9 @@ pub fn compute_impact(
             }
         }
     }
-    let mut owed: Vec<String> = obligations
+    let mut owed: Vec<String> = base_obligations
         .iter()
+        .chain(head_obligations.iter())
         .filter(|ob| {
             ob.boundary == boundary && ob.mount_paths.iter().any(|m| changed_paths.contains(m))
         })
@@ -795,25 +1010,42 @@ pub fn compute_impact(
     ImpactReport {
         affected_records: affected,
         owed_gates: owed,
+        loosened_gates: detect_loosened_gates(base_obligations, head_obligations),
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateAdmission {
-    Allow { checked_gates: Vec<String> },
-    Refuse { reasons: Vec<String> },
+    Allow {
+        checked_gates: Vec<String>,
+    },
+    Refuse {
+        reasons: Vec<String>,
+        loosened_gates: Vec<LoosenedGate>,
+    },
 }
 
-/// Single-closure $M$ deterministic boundary admission (`tally gate check`).
+/// Single-closure $M$ deterministic boundary admission (`tally gate check`), anchored against
+/// `base_obligations ∪ head_obligations` and refusing any unacknowledged loosened `base` gates.
 pub fn admit_boundary(
     changed_paths: &BTreeSet<String>,
     boundary: Boundary,
-    obligations: &[Obligation],
+    base_obligations: &[Obligation],
+    head_obligations: &[Obligation],
     evaluated: &BTreeMap<String, EvaluatedRecord>,
     tree_files: &BTreeMap<String, Vec<u8>>,
     fault: FaultMode,
 ) -> GateAdmission {
     let mut reasons = Vec::new();
+    let loosened = if fault == FaultMode::EvaluateOnlyHeadGates {
+        Vec::new()
+    } else {
+        detect_loosened_gates(base_obligations, head_obligations)
+    };
+
+    for lg in &loosened {
+        reasons.push(format!("loosened-base-gate:{}:{}", lg.gate_id, lg.reason));
+    }
 
     if fault != FaultMode::IgnoreStalePinInGate {
         for (id, ev) in evaluated {
@@ -838,19 +1070,29 @@ pub fn admit_boundary(
         }
     }
 
+    let effective_obligations: Vec<&Obligation> = if fault == FaultMode::EvaluateOnlyHeadGates {
+        head_obligations.iter().collect()
+    } else {
+        base_obligations
+            .iter()
+            .chain(head_obligations.iter())
+            .collect()
+    };
+
     let mut checked = Vec::new();
-    for ob in obligations {
+    for ob in effective_obligations {
         if ob.boundary != boundary || !ob.mount_paths.iter().any(|m| changed_paths.contains(m)) {
             continue;
         }
-        checked.push(ob.id.clone());
+        if !checked.contains(&ob.id) {
+            checked.push(ob.id.clone());
+        }
         let expected_digest = compute_mounted_digest(tree_files, &ob.mount_paths).to_hex();
 
         let satisfied = evaluated.values().any(|ev| {
             if ev.record.kind != RecordKind::Evidence || ev.standing != Standing::Yes {
                 return false;
             }
-            // Reject tampered evidence records directly.
             if compute_record_id(&ev.record).to_hex() != ev.record.id {
                 return false;
             }
@@ -869,7 +1111,10 @@ pub fn admit_boundary(
         });
 
         if !satisfied {
-            reasons.push(format!("unmet-obligation:{}", ob.id));
+            let tag = format!("unmet-obligation:{}", ob.id);
+            if !reasons.contains(&tag) {
+                reasons.push(tag);
+            }
         }
     }
 
@@ -878,7 +1123,10 @@ pub fn admit_boundary(
             checked_gates: checked,
         }
     } else {
-        GateAdmission::Refuse { reasons }
+        GateAdmission::Refuse {
+            reasons,
+            loosened_gates: loosened,
+        }
     }
 }
 
@@ -898,6 +1146,19 @@ pub fn project_packet(
     budget_bytes: usize,
     fault: FaultMode,
 ) -> HandoverPacket {
+    let all_recs: Vec<PlaneARecord> = evaluated.values().map(|e| e.record.clone()).collect();
+    let mut needs_reconcile_runs: BTreeSet<String> = BTreeSet::new();
+    for rec in &all_recs {
+        if let Some(re) = &rec.run_event
+            && matches!(
+                eval_run_status(&all_recs, &re.run_id),
+                RunStatus::NeedsReconcile { .. }
+            )
+        {
+            needs_reconcile_runs.insert(re.run_id.clone());
+        }
+    }
+
     let mut items: Vec<(u8, u8, u64, String, usize)> = evaluated
         .values()
         .map(|ev| {
@@ -905,7 +1166,12 @@ pub fn project_packet(
                 .pin_statuses
                 .iter()
                 .any(|(_, st)| matches!(st, PinStatus::Stale | PinStatus::Gone));
-            let tier = if ev.record.kind == RecordKind::Task {
+            let is_reconcile_run = ev
+                .record
+                .run_event
+                .as_ref()
+                .is_some_and(|re| needs_reconcile_runs.contains(&re.run_id));
+            let tier = if is_reconcile_run || ev.record.kind == RecordKind::Task {
                 1
             } else if has_bad_pin {
                 2

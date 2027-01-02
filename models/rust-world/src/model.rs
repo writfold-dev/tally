@@ -462,6 +462,8 @@ pub struct PlaneARecord {
     pub pins: Vec<SlicePin>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub supersedes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersede_reason: Option<String>,
     pub created_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_receipt: Option<GateReceiptData>,
@@ -506,6 +508,7 @@ impl PlaneARecord {
             parents,
             pins,
             supersedes: Vec::new(),
+            supersede_reason: None,
             created_seq,
             gate_receipt: None,
             run_event: None,
@@ -519,6 +522,13 @@ impl PlaneARecord {
         target_ids.sort();
         target_ids.dedup();
         self.supersedes = target_ids;
+        self.id = compute_record_id(&self).to_hex();
+        self
+    }
+
+    #[must_use]
+    pub fn with_supersede_reason(mut self, reason: impl Into<String>) -> Self {
+        self.supersede_reason = Some(reason.into());
         self.id = compute_record_id(&self).to_hex();
         self
     }
@@ -557,6 +567,14 @@ pub fn encode_canonical(rec: &PlaneARecord) -> Vec<u8> {
     buf.extend_from_slice(&(u32::try_from(rec.supersedes.len()).unwrap_or(u32::MAX)).to_be_bytes());
     for s in &rec.supersedes {
         push_lp(&mut buf, s.as_bytes());
+    }
+
+    match &rec.supersede_reason {
+        None => buf.push(0),
+        Some(reason) => {
+            buf.push(1);
+            push_lp(&mut buf, reason.as_bytes());
+        }
     }
 
     buf.extend_from_slice(&(u32::try_from(rec.pins.len()).unwrap_or(u32::MAX)).to_be_bytes());
@@ -610,16 +628,14 @@ pub fn is_record_authentic(sr: &StoredRecord) -> bool {
 }
 
 /// Deterministic, order-independent, hash-verified run-status observer over the record set
-/// (`#44`: requires a SINGLE causal dominator `Close` covering all `Start`, `Checkpoint`, and
-/// `Close` records for `run_id`, and rejects duplicate/forged IDs).
+/// (`#44`, `#61`: requires a SINGLE causal dominator `Close` covering all `Start`, `Checkpoint`,
+/// and `Close` records for `run_id`, and returns `Corrupt` if ANY record in the store fails
+/// schema/hash integrity — even if damage altered `run_id` or stripped `run_event`!).
 pub fn eval_run_status(records: &[PlaneARecord], run_id: &str) -> RunStatus {
     let mut by_id: BTreeMap<String, &PlaneARecord> = BTreeMap::new();
     for rec in records {
         if rec.schema != RECORD_SCHEMA_V1 || compute_record_id(rec).to_hex() != rec.id {
-            if rec.run_event.as_ref().is_some_and(|re| re.run_id == run_id) {
-                return RunStatus::Corrupt;
-            }
-            continue;
+            return RunStatus::Corrupt;
         }
         if let Some(prev) = by_id.insert(rec.id.clone(), rec)
             && encode_canonical(prev) != encode_canonical(rec)
@@ -825,7 +841,11 @@ pub fn eval_dag(
         }
     }
 
-    // Determine resolved (retired/superseded) historical records (`#39`).
+    // Determine resolved (retired/superseded) historical records (`#39`, `#56`):
+    // - An intact `Refutation` (standing == Yes) resolves its targets.
+    // - A superseding record `sp` resolves target `t` ONLY IF `sp`'s FULL evaluated standing is
+    //   `Standing::Yes` (not refuted, not transitively stale) AND either `sp` freshly pins every
+    //   path pinned by `t` OR carries an explicit non-empty `supersede_reason`.
     let mut resolved_ids: BTreeSet<String> = BTreeSet::new();
     for (id, rec) in &by_id {
         if rec.kind == RecordKind::Refutation && curr[id] == Standing::Yes {
@@ -833,9 +853,26 @@ pub fn eval_dag(
                 resolved_ids.insert(target.clone());
             }
         }
-        if rec.kind != RecordKind::Refutation && local_standing[id] == Standing::Yes {
-            for target in &rec.supersedes {
-                resolved_ids.insert(target.clone());
+        if rec.kind != RecordKind::Refutation && curr[id] == Standing::Yes {
+            let has_reason = rec
+                .supersede_reason
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            for target_id in &rec.supersedes {
+                if target_id == id {
+                    continue;
+                }
+                let Some(target_rec) = by_id.get(target_id) else {
+                    continue;
+                };
+                let covers_paths = !target_rec.pins.is_empty()
+                    && target_rec
+                        .pins
+                        .iter()
+                        .all(|tp| rec.pins.iter().any(|p| p.path == tp.path));
+                if covers_paths || has_reason {
+                    resolved_ids.insert(target_id.clone());
+                }
             }
         }
     }
@@ -855,10 +892,30 @@ pub fn eval_dag(
     out
 }
 
-/// One commit's `.tally/records/` snapshot in a `base..head` range (`#41`).
+/// One commit's `.tally/records/` snapshot in a Git merge DAG `base..head` (`#41`, `#54`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitSnapshot {
+    pub id: String,
+    pub parents: Vec<String>,
     pub records: Vec<StoredRecord>,
+}
+
+impl CommitSnapshot {
+    pub fn single(records: Vec<StoredRecord>) -> Self {
+        Self {
+            id: String::new(),
+            parents: Vec::new(),
+            records,
+        }
+    }
+
+    pub fn node(id: impl Into<String>, parents: Vec<String>, records: Vec<StoredRecord>) -> Self {
+        Self {
+            id: id.into(),
+            parents,
+            records,
+        }
+    }
 }
 
 /// Specific refusal reason from honest `verify_range`.
@@ -871,6 +928,7 @@ pub enum VerifyFailure {
     DuplicateRecordId { id: String },
     BaseRecordRemoved { id: String },
     MissingParent { record_id: String, parent: String },
+    MissingSupersededTarget { record_id: String, target: String },
     ParentCycle { record_id: String },
     PinStale { record_id: String, path: String },
     PinGone { record_id: String, path: String },
@@ -980,13 +1038,39 @@ fn validate_commit_chain(
     }
 
     if fault != FaultMode::SkipBaseMonotonicity && validated_commits.len() >= 2 {
-        for pair in validated_commits.windows(2) {
-            let prev = &pair[0];
-            let next = &pair[1];
-            for (id, rec) in prev {
-                match next.get(id) {
-                    Some(n_rec) if encode_canonical(rec) == encode_canonical(n_rec) => {}
-                    _ => failures.push(VerifyFailure::BaseRecordRemoved { id: id.clone() }),
+        let has_dag_parents = commits.iter().any(|c| !c.parents.is_empty());
+        if has_dag_parents {
+            // `#54`: Git merge-DAG parent monotonicity — every commit `c` MUST preserve every
+            // record of each of its own parent commits `p` in the range!
+            let by_cid: BTreeMap<&str, &BTreeMap<String, PlaneARecord>> = commits
+                .iter()
+                .zip(validated_commits.iter())
+                .filter(|(c, _)| !c.id.is_empty())
+                .map(|(c, m)| (c.id.as_str(), m))
+                .collect();
+            for (snap, next) in commits.iter().zip(validated_commits.iter()) {
+                for parent_cid in &snap.parents {
+                    if let Some(prev) = by_cid.get(parent_cid.as_str()) {
+                        for (id, rec) in *prev {
+                            match next.get(id) {
+                                Some(n_rec) if encode_canonical(rec) == encode_canonical(n_rec) => {
+                                }
+                                _ => failures
+                                    .push(VerifyFailure::BaseRecordRemoved { id: id.clone() }),
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for pair in validated_commits.windows(2) {
+                let prev = &pair[0];
+                let next = &pair[1];
+                for (id, rec) in prev {
+                    match next.get(id) {
+                        Some(n_rec) if encode_canonical(rec) == encode_canonical(n_rec) => {}
+                        _ => failures.push(VerifyFailure::BaseRecordRemoved { id: id.clone() }),
+                    }
                 }
             }
         }
@@ -1004,6 +1088,14 @@ fn check_parents_and_cycles(
                 failures.push(VerifyFailure::MissingParent {
                     record_id: rec.id.clone(),
                     parent: p.clone(),
+                });
+            }
+        }
+        for s in &rec.supersedes {
+            if !valid_head.contains_key(s) {
+                failures.push(VerifyFailure::MissingSupersededTarget {
+                    record_id: rec.id.clone(),
+                    target: s.clone(),
                 });
             }
         }
@@ -1175,12 +1267,32 @@ pub fn detect_loosened_gates(
             .iter()
             .find(|h| h.id == b.id && h.boundary == b.boundary);
         match matched {
-            None => out.push(LoosenedGate {
-                gate_id: b.id.clone(),
-                base_digest: b_dig,
-                head_digest: String::from("removed"),
-                reason: String::from("removed-in-head"),
-            }),
+            None => {
+                // `#58`: distinguish a gate moved to a different boundary from a true removal so
+                // an acknowledgement for "removed" can NEVER cover a moved gate!
+                if let Some(moved) = head
+                    .iter()
+                    .find(|h| h.id == b.id && h.boundary != b.boundary)
+                {
+                    out.push(LoosenedGate {
+                        gate_id: b.id.clone(),
+                        base_digest: b_dig,
+                        head_digest: format!(
+                            "moved-boundary:{:?}:{}",
+                            moved.boundary,
+                            obligation_digest(moved).to_hex()
+                        ),
+                        reason: String::from("moved-boundary"),
+                    });
+                } else {
+                    out.push(LoosenedGate {
+                        gate_id: b.id.clone(),
+                        base_digest: b_dig,
+                        head_digest: format!("removed:{}:{:?}", b.id, b.boundary),
+                        reason: String::from("removed-in-head"),
+                    });
+                }
+            }
             Some(h) => {
                 let h_dig = obligation_digest(h).to_hex();
                 let base_globs: BTreeSet<&str> = b.mount_globs.iter().map(String::as_str).collect();
@@ -1210,9 +1322,7 @@ pub fn detect_loosened_gates(
                     });
                 } else if !base_files.is_subset(&head_files)
                     || exact_dropped
-                    || (!base_globs.is_subset(&head_globs)
-                        && head_files == base_files
-                        && base_files.is_empty())
+                    || !base_globs.is_subset(&head_globs)
                 {
                     out.push(LoosenedGate {
                         gate_id: b.id.clone(),
@@ -1466,8 +1576,8 @@ pub fn admit_boundary(input: &GateCheckInput<'_>) -> GateAdmission {
                     }
                 }
             }
-            if touches && ev.standing == Standing::No {
-                reasons.push(format!("refuted-record:{id}"));
+            if touches && ev.standing != Standing::Yes {
+                reasons.push(format!("non-yes-standing:{id}:{:?}", ev.standing));
             }
         }
     }
@@ -1651,12 +1761,45 @@ fn fit_packet_line_in_budget(
     Some(best)
 }
 
-/// Project evaluated records into an exact-byte-bounded handover packet (`#45`).
-pub fn project_packet(
-    evaluated: &BTreeMap<String, EvaluatedRecord>,
-    budget_bytes: usize,
-    fault: FaultMode,
-) -> HandoverPacket {
+/// Explicit packet omission footer (`#45`: tells readers in the JSONL stream how many records
+/// were omitted when `omitted_count > 0`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PacketMetaLineV1 {
+    pub schema: String,
+    pub omitted_count: usize,
+    pub bytes: usize,
+}
+
+fn encode_packet_meta_line(omitted_count: usize) -> (String, usize) {
+    let mut meta = PacketMetaLineV1 {
+        schema: String::from("tally.packet.meta.v1"),
+        omitted_count,
+        bytes: 0,
+    };
+    for _ in 0..3 {
+        let len = serde_json::to_string(&meta).map_or(0, |s| s.len() + 1);
+        if meta.bytes == len {
+            break;
+        }
+        meta.bytes = len;
+    }
+    let json = serde_json::to_string(&meta).unwrap_or_default();
+    let total = json.len() + 1;
+    (json, total)
+}
+
+/// Project evaluated records into an exact-byte-bounded handover packet (`#45`, `#56`):
+/// - Tier 0: `NeedsReconcile` runs (strictly ahead of tasks so a 9 KB task NEVER starves a run!)
+/// - Tier 1: `Task`
+/// - Tier 2: Unresolved bad pins
+/// - Tier 3: `Refutation`
+/// - Tier 4: `Claim`
+/// - Tier 5: Other
+/// - Emits a `tally.packet.meta.v1` footer line reporting `omitted_count` within `budget_bytes`
+///   whenever `omitted_count > 0`.
+type RankedPacketItem = (u8, u8, u64, String, RecordKind, Standing, String);
+
+fn rank_packet_items(evaluated: &BTreeMap<String, EvaluatedRecord>) -> Vec<RankedPacketItem> {
     let all_recs: Vec<PlaneARecord> = evaluated.values().map(|e| e.record.clone()).collect();
     let mut needs_reconcile_runs: BTreeSet<String> = BTreeSet::new();
     for rec in &all_recs {
@@ -1669,8 +1812,7 @@ pub fn project_packet(
             needs_reconcile_runs.insert(re.run_id.clone());
         }
     }
-
-    let mut items: Vec<(u8, u8, u64, String, RecordKind, Standing, String)> = evaluated
+    let mut items: Vec<RankedPacketItem> = evaluated
         .values()
         .map(|ev| {
             let has_bad_pin = !ev.resolved
@@ -1683,7 +1825,9 @@ pub fn project_packet(
                 .run_event
                 .as_ref()
                 .is_some_and(|re| needs_reconcile_runs.contains(&re.run_id));
-            let tier = if is_reconcile_run || ev.record.kind == RecordKind::Task {
+            let tier = if is_reconcile_run {
+                0
+            } else if ev.record.kind == RecordKind::Task {
                 1
             } else if has_bad_pin {
                 2
@@ -1699,6 +1843,12 @@ pub fn project_packet(
                 Standing::Unknown => 1,
                 Standing::Yes => 2,
             };
+            let display_summary = match &ev.record.supersede_reason {
+                Some(reason) if !reason.trim().is_empty() => {
+                    format!("{} [supersede: {}]", ev.record.summary, reason)
+                }
+                _ => ev.record.summary.clone(),
+            };
             (
                 tier,
                 sev,
@@ -1706,42 +1856,77 @@ pub fn project_packet(
                 ev.record.id.clone(),
                 ev.record.kind,
                 ev.standing,
-                ev.record.summary.clone(),
+                display_summary,
             )
         })
         .collect();
-
     items.sort_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| b.2.cmp(&a.2))
             .then_with(|| a.3.cmp(&b.3))
     });
+    items
+}
 
-    let mut jsonl = String::new();
+pub fn project_packet(
+    evaluated: &BTreeMap<String, EvaluatedRecord>,
+    budget_bytes: usize,
+    fault: FaultMode,
+) -> HandoverPacket {
+    let items = rank_packet_items(evaluated);
+    let mut lines: Vec<String> = Vec::new();
     let mut selected = Vec::new();
+    let mut used = 0usize;
     let mut omitted = 0usize;
 
     for (tier, _, _, id, kind, standing, summary) in &items {
         if fault == FaultMode::IgnorePacketByteBudget {
-            let (line, _) = encode_exact_packet_line(*tier, id, *kind, *standing, summary);
-            jsonl.push_str(&line);
-            jsonl.push('\n');
+            let (line, len) = encode_exact_packet_line(*tier, id, *kind, *standing, summary);
+            lines.push(line);
+            used += len;
             selected.push(id.clone());
             continue;
         }
-        let remaining = budget_bytes.saturating_sub(jsonl.len());
-        if let Some((line, _)) =
+        let remaining = budget_bytes.saturating_sub(used);
+        if let Some((line, len)) =
             fit_packet_line_in_budget(*tier, id, *kind, *standing, summary, remaining)
         {
-            jsonl.push_str(&line);
-            jsonl.push('\n');
+            lines.push(line);
+            used += len;
             selected.push(id.clone());
         } else {
             omitted += 1;
         }
     }
 
+    let mut meta_line: Option<String> = None;
+    if fault != FaultMode::IgnorePacketByteBudget && omitted > 0 {
+        loop {
+            let (mj, mlen) = encode_packet_meta_line(omitted);
+            if used + mlen <= budget_bytes {
+                meta_line = Some(mj);
+                break;
+            }
+            if let Some(popped) = lines.pop() {
+                used = used.saturating_sub(popped.len() + 1);
+                selected.pop();
+                omitted += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let mut jsonl = String::new();
+    for line in &lines {
+        jsonl.push_str(line);
+        jsonl.push('\n');
+    }
+    if let Some(mj) = meta_line {
+        jsonl.push_str(&mj);
+        jsonl.push('\n');
+    }
     let total_bytes = jsonl.len();
     HandoverPacket {
         budget_bytes,

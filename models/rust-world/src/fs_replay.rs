@@ -140,18 +140,36 @@ impl TracedFs {
 
     pub fn remove_file(&mut self, path: &Path) -> Result<(), String> {
         fs::remove_file(path).map_err(|e| e.to_string())?;
+        // `#49`: fsync parent directory after unlink so removal is durable across power loss!
+        if let Some(parent) = path.parent() {
+            let dir_fd = File::open(parent).map_err(|e| e.to_string())?;
+            dir_fd.sync_all().map_err(|e| e.to_string())?;
+        }
         self.record_path_write(path);
         Ok(())
     }
 
-    /// Initialize `.tally/records` on disk (`init`).
+    /// Initialize `.tally/records` + `.tally/records/.gitignore` (ignoring `.tmp-*`, `#60`),
+    /// syncing `.tally/records`, `.tally`, AND `repo` root (`#49`), and snapshotting the entire
+    /// repo before/after so any undeclared side-store write is captured (`#52`).
     pub fn verb_init(&mut self, repo: &Path) -> Result<(), String> {
         self.begin_verb("init");
-        let dir = repo.join(".tally").join("records");
-        self.create_dir_all(&dir)
+        let before = snapshot_repo_tree(repo);
+        let tally_dir = repo.join(".tally");
+        let dir = tally_dir.join("records");
+        self.create_dir_all(&dir)?;
+        self.write_atomic_with_dir_fsync(&dir, ".tmp-gitignore", ".gitignore", b".tmp-*\n")?;
+        // `#49`: fsync `.tally` and repository root after creating directories!
+        for d in [&tally_dir, repo] {
+            let fd = File::open(d).map_err(|e| e.to_string())?;
+            fd.sync_all().map_err(|e| e.to_string())?;
+        }
+        self.record_disk_diff(repo, &before);
+        Ok(())
     }
 
-    /// Write a content-addressed Plane-A record atomically (`create -> write -> fsync -> rename -> dir fsync`).
+    /// Write a content-addressed Plane-A record atomically (`create -> write -> fsync -> rename -> dir fsync`),
+    /// snapshotting the entire repo before/after so even raw `fs::write` bypassing `TracedFs` is caught (`#52`).
     pub fn verb_write_record(
         &mut self,
         verb: &str,
@@ -159,11 +177,37 @@ impl TracedFs {
         rec: &PlaneARecord,
     ) -> Result<PathBuf, String> {
         self.begin_verb(verb);
+        let before = snapshot_repo_tree(repo);
         let dir = repo.join(".tally").join("records");
         let tmp_name = format!(".tmp-{}-{}.json", rec.id, rec.created_seq);
         let final_name = format!("{}.json", rec.id);
         let json = serde_json::to_string_pretty(rec).map_err(|e| e.to_string())?;
-        self.write_atomic_with_dir_fsync(&dir, &tmp_name, &final_name, json.as_bytes())
+        let res = self.write_atomic_with_dir_fsync(&dir, &tmp_name, &final_name, json.as_bytes());
+        self.record_disk_diff(repo, &before);
+        res
+    }
+
+    fn record_disk_diff(&mut self, repo: &Path, before: &BTreeMap<PathBuf, Vec<u8>>) {
+        let after = snapshot_repo_tree(repo);
+        let mut diff_entities = BTreeSet::new();
+        for (path, bytes) in &after {
+            if before.get(path) != Some(bytes) {
+                diff_entities.insert(self.classify_real_path(path));
+            }
+        }
+        if !diff_entities.is_empty() {
+            let verb = self.active_verb.clone();
+            let entry = self.observed_writes.entry(verb.clone()).or_default();
+            for e in &diff_entities {
+                entry.insert(e.clone());
+            }
+            if diff_entities.len() > 1 {
+                self.observed_atomic_groups
+                    .entry(verb)
+                    .or_default()
+                    .push(diff_entities.into_iter().collect());
+            }
+        }
     }
 
     /// Read all `.tally/records/*.json` files tolerating invalid UTF-8 and truncated JSON (`#40`),
@@ -190,10 +234,23 @@ impl TracedFs {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            if name.starts_with(".tmp-") || name == ".gitignore" || name == ".gitkeep" {
+                continue;
+            }
+            if name.starts_with(".quarantine-") {
+                corrupt.push(String::from(name));
+                continue;
+            }
             let is_json = path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-            if name.starts_with(".tmp-") || !is_json {
+            if !is_json {
+                continue;
+            }
+            // `#57`: a directory named `<id>.json` inside `.tally/records/` MUST be isolated as a
+            // corrupt entry rather than failing the whole store read with `Is a directory`!
+            if path.is_dir() {
+                corrupt.push(String::from(name));
                 continue;
             }
             let raw_bytes = fs::read(&path).map_err(|e| e.to_string())?;
@@ -212,10 +269,48 @@ impl TracedFs {
         Ok((records, corrupt))
     }
 
-    /// `verify --repair` (`#40`): restore damaged committed files from `git show HEAD:<path>`,
-    /// delete uncommitted corrupt files, and remove `.tmp-*` debris.
+    /// Walk local Git ancestor history from `HEAD` to find the latest CLEAN authentic bytes for
+    /// `.tally/records/<name>` (`#55`: never copies corrupt bytes from `HEAD`!).
+    fn find_clean_git_ancestor_bytes(repo: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
+        let rev_out = Command::new("git")
+            .current_dir(repo)
+            .args(["rev-list", "HEAD"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !rev_out.status.success() {
+            return Ok(None);
+        }
+        let revs = String::from_utf8_lossy(&rev_out.stdout);
+        for sha in revs.lines() {
+            let spec = format!("{sha}:.tally/records/{name}");
+            let show = Command::new("git")
+                .current_dir(repo)
+                .args(["show", &spec])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if show.status.success()
+                && let Ok(text) = std::str::from_utf8(&show.stdout)
+                && let Ok(record) = serde_json::from_str::<PlaneARecord>(text)
+                && is_record_authentic(&StoredRecord {
+                    filename: String::from(name),
+                    record,
+                })
+            {
+                return Ok(Some(show.stdout));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `verify --repair` (`#40`, `#55`, `#57`):
+    /// - Removes `.tmp-*` debris (with `fsync(dir)`).
+    /// - Restores damaged OR deleted committed `.tally/records/<id>.json` files from the latest
+    ///   clean ancestor commit in local Git history (`HEAD`, `HEAD~1`, ...).
+    /// - Quarantines uncommitted corrupt files OR unexpected directories named `<id>.json` into
+    ///   `.tally/records/.quarantine-<name>` (with `fsync(dir)`) so real losses remain visible!
     pub fn verb_verify_repair(&mut self, repo: &Path) -> Result<usize, String> {
         self.begin_verb("verify");
+        let before = snapshot_repo_tree(repo);
         let dir = repo.join(".tally").join("records");
         if !dir.exists() {
             return Ok(0);
@@ -236,43 +331,74 @@ impl TracedFs {
                 repaired += 1;
                 continue;
             }
+            if name.starts_with(".quarantine-") {
+                continue;
+            }
             let is_json = path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
             if !is_json {
                 continue;
             }
-            let raw_bytes = fs::read(&path).map_err(|e| e.to_string())?;
-            let valid = std::str::from_utf8(&raw_bytes)
-                .ok()
-                .and_then(|t| serde_json::from_str::<PlaneARecord>(t).ok())
-                .is_some_and(|record| {
-                    is_record_authentic(&StoredRecord {
-                        filename: String::from(name),
-                        record,
-                    })
-                });
+            let is_dir = path.is_dir();
+            let valid = !is_dir
+                && fs::read(&path)
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .and_then(|t| serde_json::from_str::<PlaneARecord>(&t).ok())
+                    .is_some_and(|record| {
+                        is_record_authentic(&StoredRecord {
+                            filename: String::from(name),
+                            record,
+                        })
+                    });
             if !valid {
-                // Try restoring clean committed bytes from Git HEAD first.
-                let git_spec = format!("HEAD:.tally/records/{name}");
-                let out = Command::new("git")
-                    .current_dir(repo)
-                    .args(["show", &git_spec])
-                    .output()
-                    .map_err(|e| e.to_string())?;
-                if out.status.success() {
+                if !is_dir
+                    && let Some(clean_bytes) = Self::find_clean_git_ancestor_bytes(repo, name)?
+                {
                     self.write_atomic_with_dir_fsync(
                         &dir,
                         &format!(".tmp-repair-{name}"),
                         name,
-                        &out.stdout,
+                        &clean_bytes,
                     )?;
                 } else {
-                    self.remove_file(&path)?;
+                    let qpath = dir.join(format!(".quarantine-{name}"));
+                    fs::rename(&path, &qpath).map_err(|e| e.to_string())?;
+                    let dir_fd = File::open(&dir).map_err(|e| e.to_string())?;
+                    dir_fd.sync_all().map_err(|e| e.to_string())?;
+                    self.record_path_write(&qpath);
                 }
                 repaired += 1;
             }
         }
+
+        // Restore any committed `.tally/records/*.json` deleted on disk from local Git `HEAD` (`#55`).
+        let ls_out = Command::new("git")
+            .current_dir(repo)
+            .args(["ls-tree", "--name-only", "HEAD", ".tally/records/"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if ls_out.status.success() {
+            for rel in String::from_utf8_lossy(&ls_out.stdout).lines() {
+                if let Some(name) = Path::new(rel).file_name().and_then(|n| n.to_str())
+                    && Path::new(name)
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                    && !dir.join(name).exists()
+                    && let Some(clean_bytes) = Self::find_clean_git_ancestor_bytes(repo, name)?
+                {
+                    self.write_atomic_with_dir_fsync(
+                        &dir,
+                        &format!(".tmp-repair-{name}"),
+                        name,
+                        &clean_bytes,
+                    )?;
+                    repaired += 1;
+                }
+            }
+        }
+        self.record_disk_diff(repo, &before);
         Ok(repaired)
     }
 
@@ -494,31 +620,15 @@ fn run_concurrent_space_and_laptop_merge(
     Ok((space_ckpt, laptop_close))
 }
 
-fn verify_fresh_space_handover(
-    laptop: &Path,
-    space2: &Path,
-    claim1_id: &str,
+fn verify_reconcile_on_space2(
+    laptop_recs: &[PlaneARecord],
+    found_recs: &[PlaneARecord],
     space_ckpt_id: &str,
     laptop_close_id: &str,
-    obligations: &[Obligation],
-    obs: &mut TracedFs,
-) -> Result<ReplayOutcome, String> {
-    let (found_stored, c_find) = obs.read_records_and_corrupt("find", space2)?;
-    let (stale_stored, _) = obs.read_records_and_corrupt("stale", space2)?;
-    let (impact_stored, _) = obs.read_records_and_corrupt("impact", space2)?;
-    let (packet_stored, _) = obs.read_records_and_corrupt("packet", space2)?;
-    let (verify_stored, c_verify) = obs.read_records_and_corrupt("verify", space2)?;
-    let (laptop_stored, _) = obs.read_records_and_corrupt("find", laptop)?;
-    assert!(c_find.is_empty() && c_verify.is_empty());
-    assert_eq!(found_stored.len(), 5);
-    assert_eq!(stale_stored.len(), 5);
-
-    let found_recs: Vec<PlaneARecord> = found_stored.iter().map(|s| s.record.clone()).collect();
-    let laptop_recs: Vec<PlaneARecord> = laptop_stored.iter().map(|s| s.record.clone()).collect();
-    let mut checks: BTreeSet<&'static str> = BTreeSet::new();
-
-    let status_laptop = eval_run_status(&laptop_recs, "run-1");
-    let status_space2 = eval_run_status(&found_recs, "run-1");
+    checks: &mut BTreeSet<&'static str>,
+) {
+    let status_laptop = eval_run_status(laptop_recs, "run-1");
+    let status_space2 = eval_run_status(found_recs, "run-1");
     assert_eq!(status_laptop, status_space2);
     if matches!(
         &status_space2,
@@ -527,7 +637,7 @@ fn verify_fresh_space_handover(
         checks.insert("concurrent_run_needs_reconcile");
     }
 
-    let mut reconciled = found_recs.clone();
+    let mut reconciled = found_recs.to_vec();
     reconciled.push(
         PlaneARecord::build(
             RecordKind::Run,
@@ -545,6 +655,49 @@ fn verify_fresh_space_handover(
     if eval_run_status(&reconciled, "run-1") == RunStatus::Closed {
         checks.insert("reconciled_run_closed");
     }
+}
+
+fn verify_fresh_space_handover(
+    laptop: &Path,
+    space2: &Path,
+    claim1_id: &str,
+    space_ckpt_id: &str,
+    laptop_close_id: &str,
+    obligations: &[Obligation],
+    obs: &mut TracedFs,
+) -> Result<ReplayOutcome, String> {
+    // Plant `.tmp-*` crash debris directly on `space2` BEFORE reading so any real-reader
+    // regression that fails to skip `.tmp-*.json` files fails immediately (`#52`)!
+    fs::write(
+        space2.join(".tally/records/.tmp-sigkill-reader-check.json"),
+        b"{\"truncated_tmp_debris",
+    )
+    .map_err(|e| e.to_string())?;
+
+    let (found_stored, c_find) = obs.read_records_and_corrupt("find", space2)?;
+    let (stale_stored, _) = obs.read_records_and_corrupt("stale", space2)?;
+    let (impact_stored, _) = obs.read_records_and_corrupt("impact", space2)?;
+    let (packet_stored, _) = obs.read_records_and_corrupt("packet", space2)?;
+    let (verify_stored, c_verify) = obs.read_records_and_corrupt("verify", space2)?;
+    let (laptop_stored, _) = obs.read_records_and_corrupt("find", laptop)?;
+    assert!(
+        c_find.is_empty() && c_verify.is_empty(),
+        "real reader must ignore .tmp-*.json crash debris, got c_find={c_find:?} c_verify={c_verify:?}"
+    );
+    assert_eq!(found_stored.len(), 5);
+    assert_eq!(stale_stored.len(), 5);
+    let _ = fs::remove_file(space2.join(".tally/records/.tmp-sigkill-reader-check.json"));
+
+    let found_recs: Vec<PlaneARecord> = found_stored.iter().map(|s| s.record.clone()).collect();
+    let laptop_recs: Vec<PlaneARecord> = laptop_stored.iter().map(|s| s.record.clone()).collect();
+    let mut checks: BTreeSet<&'static str> = BTreeSet::new();
+    verify_reconcile_on_space2(
+        &laptop_recs,
+        &found_recs,
+        space_ckpt_id,
+        laptop_close_id,
+        &mut checks,
+    );
 
     let mut live_tree_s2 = BTreeMap::new();
     let bytes = fs::read(space2.join("src/lib.rs")).map_err(|e| e.to_string())?;
@@ -577,17 +730,18 @@ fn verify_fresh_space_handover(
         fault: FaultMode::None,
     });
     assert!(matches!(adm_ok, GateAdmission::Allow { .. }));
+    // `#54`: load the REAL Git merge DAG (`git rev-list --topo-order --reverse --parents HEAD`)
+    // and pass it to `verify_range`, verifying a real 2-machine merge passes green!
+    let real_dag = load_real_git_commit_dag(space2)?;
     assert!(
-        verify_range(
-            &[CommitSnapshot {
-                records: verify_stored.clone()
-            }],
-            &[],
-            &live_tree_s2,
-            FaultMode::None
-        )
-        .ok
+        real_dag.iter().any(|c| c.parents.len() >= 2),
+        "#54: real Git replay MUST contain an actual 2-parent merge commit"
     );
+    assert!(
+        verify_range(&real_dag, &[], &live_tree_s2, FaultMode::None).ok,
+        "#54: real Git merge DAG must pass verify_range cleanly!"
+    );
+    checks.insert("real_git_merge_dag_verified");
 
     let packet_recs: Vec<PlaneARecord> = packet_stored.iter().map(|s| s.record.clone()).collect();
     let eval_pkt = eval_dag(&packet_recs, &live_tree_s2);
@@ -642,18 +796,20 @@ fn run_hostile_space2_checks(
         checks.insert("loosened_base_gate_refused");
     }
 
-    // Hostile AS2 + #40 check: mid-UTF-8 cut final file + .tmp-* debris -> isolated & repaired!
-    let utf8_bad_path = space2.join(".tally/records/ab_bad_utf8.json");
+    // Hostile AS2 + #40 + #55 check:
+    // (a) Corrupt a COMMITTED record on disk with mid-UTF-8 truncation -> isolated, refused,
+    //     and cleanly restored from Git history by `verify --repair`!
+    let committed_path = space2.join(format!(".tally/records/{claim1_id}.json"));
     fs::write(
-        &utf8_bad_path,
+        &committed_path,
         b"{\"schema\":\"tally.record.v1\",\"summary\":\"caf\xc3",
     )
     .map_err(|e| e.to_string())?;
     let (recs_c, corrupt_list) = obs.read_records_and_corrupt("verify", space2)?;
-    assert_eq!(recs_c.len(), 5, "sibling records must still be read");
-    assert_eq!(corrupt_list, vec![String::from("ab_bad_utf8.json")]);
+    assert_eq!(recs_c.len(), 4, "sibling records must still be read");
+    assert_eq!(corrupt_list, vec![format!("{claim1_id}.json")]);
     if !verify_range(
-        &[CommitSnapshot { records: recs_c }],
+        &[CommitSnapshot::single(recs_c)],
         &corrupt_list,
         live_tree_s2,
         FaultMode::None,
@@ -663,15 +819,13 @@ fn run_hostile_space2_checks(
         checks.insert("invalid_utf8_isolated_and_refused");
     }
 
-    // Repair cleans uncommitted corrupt file and returns verify to green!
     let repaired_cnt = obs.verb_verify_repair(space2)?;
     assert!(repaired_cnt >= 1);
     let (recs_after, corrupt_after) = obs.read_records_and_corrupt("verify", space2)?;
     if corrupt_after.is_empty()
+        && recs_after.len() == 5
         && verify_range(
-            &[CommitSnapshot {
-                records: recs_after,
-            }],
+            &[CommitSnapshot::single(recs_after)],
             &[],
             live_tree_s2,
             FaultMode::None,
@@ -684,7 +838,7 @@ fn run_hostile_space2_checks(
     let mut tampered = verify_stored.to_vec();
     tampered[0].record.summary.push_str("_TAMPERED");
     if !verify_range(
-        &[CommitSnapshot { records: tampered }],
+        &[CommitSnapshot::single(tampered)],
         &[],
         live_tree_s2,
         FaultMode::None,
@@ -907,4 +1061,84 @@ fn compare_diff_clones(
         }
     }
     Ok(())
+}
+
+/// Recursively snapshot every regular file under `repo` (including `.tally/` and `.git/`) so even
+/// undeclared raw `fs::write` calls bypassing `TracedFs` are observed on disk (`#52`).
+fn snapshot_repo_tree(repo: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![repo.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file()
+                && let Ok(bytes) = fs::read(&path)
+            {
+                out.insert(path, bytes);
+            }
+        }
+    }
+    out
+}
+
+/// Extract the REAL Git commit DAG (`git rev-list --topo-order --reverse --parents HEAD`) into
+/// `CommitSnapshot` nodes for honest DAG-monotone `verify_range` (`#54`).
+pub fn load_real_git_commit_dag(repo: &Path) -> Result<Vec<CommitSnapshot>, String> {
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args(["rev-list", "--topo-order", "--reverse", "--parents", "HEAD"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    let mut dag = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let Some(sha) = parts.next() else {
+            continue;
+        };
+        let parents: Vec<String> = parts.map(String::from).collect();
+        let ls = Command::new("git")
+            .current_dir(repo)
+            .args(["ls-tree", "--name-only", sha, ".tally/records/"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let mut records = Vec::new();
+        if ls.status.success() {
+            for rel in String::from_utf8_lossy(&ls.stdout).lines() {
+                if let Some(name) = Path::new(rel).file_name().and_then(|n| n.to_str())
+                    && !name.starts_with(".tmp-")
+                    && Path::new(name)
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                {
+                    let show = Command::new("git")
+                        .current_dir(repo)
+                        .args(["show", &format!("{sha}:{rel}")])
+                        .output()
+                        .map_err(|e| e.to_string())?;
+                    if show.status.success()
+                        && let Ok(text) = std::str::from_utf8(&show.stdout)
+                        && let Ok(record) = serde_json::from_str::<PlaneARecord>(text)
+                    {
+                        records.push(StoredRecord {
+                            filename: String::from(name),
+                            record,
+                        });
+                    }
+                }
+            }
+        }
+        dag.push(CommitSnapshot::node(sha, parents, records));
+    }
+    Ok(dag)
 }

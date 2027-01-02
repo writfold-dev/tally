@@ -9,10 +9,10 @@ use crate::model::{
     AckLoosenedGate, Boundary, CommitSnapshot, FaultMode, GateAdmission, GateCheckInput,
     GateReceiptData, Obligation, PinStatus, PlaneARecord, RecordKind, RunEventData, RunOp,
     RunStatus, SlicePin, Standing, StoredRecord, admit_boundary, compute_impact,
-    compute_mounted_digest, detect_loosened_gates, effective_obligations, eval_dag,
-    eval_run_status, evaluate_pin, is_record_authentic, obligation_digest, project_packet,
-    verify_range,
+    compute_mounted_digest, eval_dag, eval_run_status, evaluate_pin, is_record_authentic,
+    obligation_digest, project_packet, verify_range,
 };
+use crate::oracle;
 
 /// Which clone executes an action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,10 +42,11 @@ pub enum GitOpOutcome {
     MergeConflict,
 }
 
-/// One committed snapshot on `origin` (enables full range `c_0..=c_n` verification `#41`).
+/// One committed snapshot on `origin` (enables full Git merge DAG `base..head` verification `#41`, `#54`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OriginCommit {
     pub id: usize,
+    pub parents: Vec<usize>,
     pub records: BTreeMap<String, String>,
     pub tree_files: BTreeMap<String, Vec<u8>>,
     pub obligations: Vec<Obligation>,
@@ -74,26 +75,33 @@ pub struct CloneState {
     pub epoch: u32,
     /// Commit ID on `origin` that this clone last synced with (common ancestor `O` for 3-way merge).
     pub synced_origin_commit: usize,
-    /// All files in `.tally/records/` — INCLUDING `.tmp-*` debris so readers truly filter them (`#49`)!
+    /// Merge-base commit ID on `origin` anchoring `.tally/gates/*.toml` comparison (`#58`).
+    pub base_commit_id: usize,
+    /// All files in `.tally/records/` — INCLUDING `.tmp-*` debris and `.quarantine-*` loss files (`#49`, `#55`)!
     pub records: BTreeMap<String, String>,
     /// Local working tree source files.
     pub tree_files: BTreeMap<String, Vec<u8>>,
     /// Local working tree `.tally/gates/*.toml` obligations (travels with Git push/pull `#43`/`#47`).
     pub head_obligations: Vec<Obligation>,
+    /// Record IDs for which a local write returned Ok to the caller (pure return-value observation,
+    /// zero fault-switch branching `W5`/`#52`).
+    pub acknowledged_writes: BTreeSet<String>,
     /// Only used by `FaultMode::StoreRecordOnlyInLocalCache` mutant (never pushed to origin!).
     pub mutant_local_only_records: BTreeMap<String, String>,
 }
 
 impl CloneState {
-    fn from_origin(origin: &OriginRepo, epoch: u32) -> Self {
+    pub fn from_origin(origin: &OriginRepo, epoch: u32) -> Self {
         let h = origin.head();
         Self {
             initialized: !h.records.is_empty(),
             epoch,
             synced_origin_commit: h.id,
+            base_commit_id: h.id,
             records: h.records.clone(),
             tree_files: h.tree_files.clone(),
             head_obligations: h.obligations.clone(),
+            acknowledged_writes: BTreeSet::new(),
             mutant_local_only_records: BTreeMap::new(),
         }
     }
@@ -115,6 +123,8 @@ pub struct MemWorld {
     pub space_dropped_base: BTreeSet<String>,
     /// Ground-truth record IDs explicitly deleted by hostile `DropBaseRecord` (for O1 vs O3 separation).
     pub hostile_dropped_ids: BTreeSet<String>,
+    /// Ground-truth filenames explicitly corrupted by hostile `CorruptFinalFile` (for AS2 crash check).
+    pub hostile_corrupt_files: BTreeSet<String>,
     pub next_seq: u64,
 }
 
@@ -133,6 +143,8 @@ pub enum WorldAction {
         target_idx: usize,
         summary: String,
         pin_path: Option<String>,
+        supersede_reason: Option<String>,
+        crash: Option<CrashPoint>,
     },
     AppendRunOp {
         machine: MachineId,
@@ -157,7 +169,10 @@ pub enum WorldAction {
         machine: MachineId,
         gate_id: String,
     },
-    RepairCorrupt(MachineId),
+    RepairCorrupt {
+        machine: MachineId,
+        crash: Option<CrashPoint>,
+    },
     Push(MachineId),
     Pull(MachineId),
     VanishAndRespawnSpace,
@@ -269,6 +284,7 @@ impl MemWorld {
         );
         let init_commit = OriginCommit {
             id: 0,
+            parents: Vec::new(),
             records: BTreeMap::new(),
             tree_files,
             obligations: vec![default_unit_obligation()],
@@ -288,6 +304,7 @@ impl MemWorld {
             laptop_dropped_base: BTreeSet::new(),
             space_dropped_base: BTreeSet::new(),
             hostile_dropped_ids: BTreeSet::new(),
+            hostile_corrupt_files: BTreeSet::new(),
             next_seq: 1,
         }
     }
@@ -332,6 +349,10 @@ impl MemWorld {
         let mut corrupt = Vec::new();
         for (fname, json) in &st.records {
             if fault != FaultMode::SkipTmpFilterInReader && fname.starts_with(".tmp-") {
+                continue;
+            }
+            if fname.starts_with(".quarantine-") {
+                corrupt.push(fname.clone());
                 continue;
             }
             match serde_json::from_str::<PlaneARecord>(json) {
@@ -403,6 +424,7 @@ impl MemWorld {
                 } else {
                     st.records.insert(final_name, json);
                 }
+                st.acknowledged_writes.insert(rec.id.clone());
             }
         }
     }
@@ -430,7 +452,18 @@ impl MemWorld {
                 target_idx,
                 summary,
                 pin_path,
-            } => self.apply_supersede(machine, target_idx, summary, pin_path, fault, &mut ev),
+                supersede_reason,
+                crash,
+            } => self.apply_supersede(
+                machine,
+                target_idx,
+                summary,
+                pin_path,
+                supersede_reason,
+                crash,
+                fault,
+                &mut ev,
+            ),
             WorldAction::AppendRunOp {
                 machine,
                 run_id,
@@ -459,27 +492,14 @@ impl MemWorld {
                 &mut ev,
             ),
             WorldAction::LoosenHeadGate { machine, gate_id } => {
-                let st = self.clone_mut(machine);
-                let before = st.head_obligations.len();
-                st.head_obligations.retain(|o| o.id != gate_id);
-                if st.head_obligations.len() < before {
-                    ev.loosened_gate_injected = 1;
-                }
+                self.apply_loosen_gate(machine, &gate_id, &mut ev);
             }
-            WorldAction::RepairCorrupt(machine) => self.apply_repair(machine),
-            WorldAction::Push(machine) => {
-                git_out = self.apply_push_git(machine, fault, &mut ev);
+            WorldAction::RepairCorrupt { machine, crash } => {
+                self.apply_repair(machine, crash, &mut ev);
             }
-            WorldAction::Pull(machine) => {
-                git_out = self.apply_pull_git(machine, &mut ev);
-            }
-            WorldAction::VanishAndRespawnSpace => {
-                let next_epoch = self.space.epoch.saturating_add(1);
-                self.space = CloneState::from_origin(&self.origin, next_epoch);
-                self.space_tampered.clear();
-                self.space_dropped_base.clear();
-                ev.ephemeral_vanish_respawn = 1;
-            }
+            WorldAction::Push(machine) => git_out = self.apply_push_git(machine, &mut ev),
+            WorldAction::Pull(machine) => git_out = self.apply_pull_git(machine, &mut ev),
+            WorldAction::VanishAndRespawnSpace => self.apply_vanish_space(&mut ev),
             WorldAction::EditSource {
                 machine,
                 path,
@@ -509,6 +529,23 @@ impl MemWorld {
             } => self.apply_drop_base(machine, record_idx, &mut ev),
         }
         (ev, git_out)
+    }
+
+    fn apply_loosen_gate(&mut self, machine: MachineId, gate_id: &str, ev: &mut StepEvents) {
+        let st = self.clone_mut(machine);
+        let before = st.head_obligations.len();
+        st.head_obligations.retain(|o| o.id != gate_id);
+        if st.head_obligations.len() < before {
+            ev.loosened_gate_injected = 1;
+        }
+    }
+
+    fn apply_vanish_space(&mut self, ev: &mut StepEvents) {
+        let next_epoch = self.space.epoch.saturating_add(1);
+        self.space = CloneState::from_origin(&self.origin, next_epoch);
+        self.space_tampered.clear();
+        self.space_dropped_base.clear();
+        ev.ephemeral_vanish_respawn = 1;
     }
 
     fn apply_shift_source(&mut self, machine: MachineId, path: &str, prefix: Vec<u8>) {
@@ -546,12 +583,15 @@ impl MemWorld {
         self.write_record_with_crash(machine, &rec, crash, fault, ev);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_supersede(
         &mut self,
         machine: MachineId,
         target_idx: usize,
         summary: String,
         pin_path: Option<String>,
+        supersede_reason: Option<String>,
+        crash: Option<CrashPoint>,
         fault: FaultMode,
         ev: &mut StepEvents,
     ) {
@@ -571,9 +611,12 @@ impl MemWorld {
         {
             pins.push(pin);
         }
-        let rec = PlaneARecord::build(RecordKind::Claim, summary, "", vec![], pins, seq)
+        let mut rec = PlaneARecord::build(RecordKind::Claim, summary, "", vec![], pins, seq)
             .with_supersedes(vec![target_id]);
-        self.write_record_with_crash(machine, &rec, None, fault, ev);
+        if let Some(reason) = supersede_reason {
+            rec = rec.with_supersede_reason(reason);
+        }
+        self.write_record_with_crash(machine, &rec, crash, fault, ev);
     }
 
     fn apply_append_run_op(
@@ -692,46 +735,137 @@ impl MemWorld {
         self.write_record_with_crash(machine, &rec, crash, fault, ev);
     }
 
-    /// `verify --repair` (`#40`): restore damaged/missing base records from `origin`, remove
-    /// uncommitted corrupt final files, and clean `.tmp-*` debris.
-    fn apply_repair(&mut self, machine: MachineId) {
-        let origin_records = self.origin.head().records.clone();
-        let st = self.clone_mut(machine);
+    /// Find the latest CLEAN authentic bytes for `fname` in this clone's local ancestor history
+    /// `0..=synced` (`#55`: never copies corrupt bytes from `HEAD` and never pulls unfetched origin!).
+    fn find_clean_ancestor_record(&self, synced: usize, fname: &str) -> Option<String> {
+        let cap = synced.min(self.origin.commits.len().saturating_sub(1));
+        for cid in (0..=cap).rev() {
+            if let Some(json) = self.origin.commits[cid].records.get(fname)
+                && serde_json::from_str::<PlaneARecord>(json).is_ok_and(|record| {
+                    is_record_authentic(&StoredRecord {
+                        filename: String::from(fname),
+                        record,
+                    })
+                })
+            {
+                return Some(json.clone());
+            }
+        }
+        None
+    }
+
+    /// `verify --repair` (`#40`, `#49`, `#55`):
+    /// - Restores damaged or deleted committed files from the latest clean ancestor in local Git
+    ///   history (`0..=synced`), never pulling unfetched origin commits.
+    /// - Quarantines uncommitted corrupt files into `.quarantine-<fname>` (preserving damaged bytes
+    ///   visibly so a lost refutation NEVER disappears silently!).
+    /// - Removes `.tmp-*` debris and supports crash injection at all 5 cut points (`#49`).
+    fn apply_repair(&mut self, machine: MachineId, crash: Option<CrashPoint>, ev: &mut StepEvents) {
+        if let Some(cp) = crash {
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.saturating_add(1);
+            if cp == CrashPoint::AfterRenameBeforeDirFsync {
+                ev.unsynced_power_loss = 1;
+            } else {
+                self.clone_mut(machine)
+                    .records
+                    .insert(format!(".tmp-repair-{seq}.json"), String::from("{"));
+                ev.sigkill_debris_created = 1;
+            }
+            return;
+        }
+
+        let synced = self.clone_ref(machine).synced_origin_commit;
+        let head_keys: Vec<String> = self
+            .origin
+            .commit_by_id(synced)
+            .records
+            .keys()
+            .cloned()
+            .collect();
+        let local_entries: Vec<(String, String)> = self
+            .clone_ref(machine)
+            .records
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        let mut restored_ids = BTreeSet::new();
+        let mut quarantined_names = Vec::new();
         let mut to_remove = Vec::new();
-        for (fname, json) in &st.records {
+        let mut to_insert = Vec::new();
+
+        for (fname, json) in local_entries {
             if fname.starts_with(".tmp-") {
-                to_remove.push(fname.clone());
+                to_remove.push(fname);
                 continue;
             }
-            let valid = serde_json::from_str::<PlaneARecord>(json).is_ok_and(|record| {
+            if fname.starts_with(".quarantine-") {
+                continue;
+            }
+            let valid = serde_json::from_str::<PlaneARecord>(&json).is_ok_and(|record| {
                 is_record_authentic(&StoredRecord {
                     filename: fname.clone(),
                     record,
                 })
             });
             if !valid {
-                to_remove.push(fname.clone());
+                if let Some(clean_json) = self.find_clean_ancestor_record(synced, &fname) {
+                    to_insert.push((fname.clone(), clean_json));
+                    restored_ids.insert(fname.clone());
+                    if let Some(id) = fname.strip_suffix(".json") {
+                        restored_ids.insert(String::from(id));
+                    }
+                } else {
+                    // `#55`: quarantine uncommitted corrupt bytes visibly instead of silently erasing!
+                    let qname = format!(".quarantine-{fname}");
+                    to_remove.push(fname);
+                    to_insert.push((qname.clone(), json));
+                    quarantined_names.push(qname);
+                }
             }
         }
+
+        // Restore any committed file that was deleted on disk from its latest clean local ancestor.
+        for hkey in head_keys {
+            if !self.clone_ref(machine).records.contains_key(&hkey)
+                && let Some(clean_json) = self.find_clean_ancestor_record(synced, &hkey)
+            {
+                to_insert.push((hkey.clone(), clean_json));
+                restored_ids.insert(hkey.clone());
+                if let Some(id) = hkey.strip_suffix(".json") {
+                    restored_ids.insert(String::from(id));
+                }
+            }
+        }
+
+        let st = self.clone_mut(machine);
         for fname in to_remove {
             st.records.remove(&fname);
         }
-        // Restore any committed records from origin.
-        for (fname, json) in origin_records {
+        for (fname, json) in to_insert {
             st.records.insert(fname, json);
         }
-        self.tampered_mut(machine).clear();
-        self.dropped_mut(machine).clear();
+        let surviving: BTreeSet<String> = st.records.keys().cloned().collect();
+        st.acknowledged_writes
+            .retain(|id| surviving.contains(&format!("{id}.json")));
+
+        // `#55`: NEVER wipe tampered/dropped blindly! Only clear records genuinely restored cleanly;
+        // add quarantined loss markers to `tampered` and `hostile_corrupt_files` so they remain visible!
+        self.tampered_mut(machine)
+            .retain(|id| !restored_ids.contains(id));
+        self.dropped_mut(machine)
+            .retain(|id| !restored_ids.contains(id));
+        for q in quarantined_names {
+            self.tampered_mut(machine).insert(q.clone());
+            self.hostile_corrupt_files.insert(q);
+        }
     }
 
-    /// Faithful Git `push` (`#47`): refuses non-fast-forward when `synced_origin_commit != origin.head().id`,
-    /// moves committed records (excluding `.tmp-*`), `tree_files`, and `head_obligations` to `origin`.
-    fn apply_push_git(
-        &mut self,
-        machine: MachineId,
-        fault: FaultMode,
-        ev: &mut StepEvents,
-    ) -> GitOpOutcome {
+    /// Faithful Git `push` (`#47`, `W5`/`#52`): refuses non-fast-forward when
+    /// `synced_origin_commit != origin.head().id`, moves committed records (excluding `.tmp-*`),
+    /// `tree_files`, and `head_obligations` to `origin`. Zero `FaultMode` branching!
+    fn apply_push_git(&mut self, machine: MachineId, ev: &mut StepEvents) -> GitOpOutcome {
         let origin_head_id = self.origin.head().id;
         let synced = self.clone_ref(machine).synced_origin_commit;
         if synced != origin_head_id {
@@ -746,16 +880,28 @@ impl MemWorld {
             .filter(|(k, _)| !k.starts_with(".tmp-"))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let local_only_mutant = self.clone_ref(machine).mutant_local_only_records.clone();
         let local_tree = self.clone_ref(machine).tree_files.clone();
         let local_obs = self.clone_ref(machine).head_obligations.clone();
+
+        // Purely observe every record ID whose write returned Ok on this clone before push returned Ok.
+        let acked: Vec<String> = self
+            .clone_mut(machine)
+            .acknowledged_writes
+            .iter()
+            .cloned()
+            .collect();
+        self.clone_mut(machine).acknowledged_writes.clear();
+        for id in acked {
+            if !self.hostile_dropped_ids.contains(&id) {
+                self.pushed_clean_ids.insert(id);
+            }
+        }
 
         // Check whether anything actually changed relative to origin head.
         let head = self.origin.head();
         let changed = local_clean_records != head.records
             || local_tree != head.tree_files
-            || local_obs != head.obligations
-            || !local_only_mutant.is_empty();
+            || local_obs != head.obligations;
         if !changed {
             return GitOpOutcome::Ok;
         }
@@ -770,17 +916,11 @@ impl MemWorld {
                 self.pushed_clean_ids.insert(rec.id);
             }
         }
-        if fault == FaultMode::StoreRecordOnlyInLocalCache {
-            for v in local_only_mutant.values() {
-                if let Ok(rec) = serde_json::from_str::<PlaneARecord>(v) {
-                    self.pushed_clean_ids.insert(rec.id);
-                }
-            }
-        }
 
         let new_id = self.origin.commits.len();
         self.origin.commits.push(OriginCommit {
             id: new_id,
+            parents: vec![origin_head_id],
             records: local_clean_records,
             tree_files: local_tree,
             obligations: local_obs,
@@ -803,9 +943,9 @@ impl MemWorld {
         let remote = self.origin.head().clone();
         let local = self.clone_ref(machine).clone();
 
-        // 3-way merge source tree files.
+        // Line-level 3-way merge of source tree files (`#60`: disjoint line edits merge cleanly!).
         let Ok(merged_tree) =
-            merge_three_way_map(&base.tree_files, &local.tree_files, &remote.tree_files)
+            merge_three_way_text_map(&base.tree_files, &local.tree_files, &remote.tree_files)
         else {
             ev.git_merge_conflict = 1;
             return GitOpOutcome::MergeConflict;
@@ -854,11 +994,21 @@ impl MemWorld {
             && local.tree_files == base.tree_files
             && local.head_obligations == base.obligations;
 
+        let local_untouched_gates = local.head_obligations == base.obligations;
+        let remote_did_not_loosen = oracle::ref_loosened_gate_ids(
+            &base.obligations,
+            &remote.obligations,
+            &remote.tree_files,
+        )
+        .is_empty();
         let st = self.clone_mut(machine);
         st.tree_files = merged_tree;
         st.records = merged_recs;
         st.head_obligations = merged_obs;
         st.synced_origin_commit = origin_head_id;
+        if local_untouched_gates && remote_did_not_loosen {
+            st.base_commit_id = origin_head_id;
+        }
 
         // Reconcile ground-truth tampered/dropped trackers for any restored records.
         let mut present_valid = BTreeSet::new();
@@ -903,7 +1053,9 @@ impl MemWorld {
             let orig_id = rec.id.clone();
             rec.summary.push_str("_TAMPERED");
             if let Ok(bad_json) = serde_json::to_string(&rec) {
-                self.clone_mut(machine).records.insert(key, bad_json);
+                let st = self.clone_mut(machine);
+                st.records.insert(key, bad_json);
+                st.acknowledged_writes.remove(&orig_id);
                 self.tampered_mut(machine).insert(orig_id);
                 ev.tamper_or_drop_injected = 1;
             }
@@ -930,24 +1082,37 @@ impl MemWorld {
         self.clone_mut(machine)
             .records
             .insert(key.clone(), String::from("{\"truncated_half_written"));
-        self.tampered_mut(machine).insert(key);
+        if let Some(id) = key.strip_suffix(".json") {
+            self.clone_mut(machine).acknowledged_writes.remove(id);
+        }
+        self.tampered_mut(machine).insert(key.clone());
+        self.hostile_corrupt_files.insert(key);
         ev.tamper_or_drop_injected = 1;
     }
 
     fn apply_drop_base(&mut self, machine: MachineId, record_idx: usize, ev: &mut StepEvents) {
-        let base_keys: Vec<String> = self.origin.head().records.keys().cloned().collect();
+        let synced = self.clone_ref(machine).synced_origin_commit;
+        let base_keys: Vec<String> = self
+            .origin
+            .commit_by_id(synced)
+            .records
+            .keys()
+            .cloned()
+            .collect();
         if base_keys.is_empty() {
             return;
         }
         let key = base_keys[record_idx % base_keys.len()].clone();
         if let Some(removed_json) = self.clone_mut(machine).records.remove(&key) {
             self.tampered_mut(machine).remove(&key);
-            if let Ok(rec) = serde_json::from_str::<PlaneARecord>(&removed_json) {
-                self.tampered_mut(machine).remove(&rec.id);
-                self.dropped_mut(machine).insert(rec.id.clone());
-                self.hostile_dropped_ids.insert(rec.id);
-                ev.tamper_or_drop_injected = 1;
-            }
+            let id = serde_json::from_str::<PlaneARecord>(&removed_json).map_or_else(
+                |_| key.strip_suffix(".json").unwrap_or(&key).to_string(),
+                |rec| rec.id,
+            );
+            self.tampered_mut(machine).remove(&id);
+            self.dropped_mut(machine).insert(id.clone());
+            self.hostile_dropped_ids.insert(id);
+            ev.tamper_or_drop_injected = 1;
         }
     }
 
@@ -966,28 +1131,37 @@ impl MemWorld {
             self.check_machine_invariants(machine, fault, events)?;
         }
 
-        // O3: run status observer is order-independent over the merged record set.
+        // O3: run status observer is order-independent AND agrees with independent oracle (`W9`).
         let mut rev_origin = origin_recs.clone();
         rev_origin.reverse();
         let st_fwd = eval_run_status(&origin_recs, "r1");
         let st_rev = eval_run_status(&rev_origin, "r1");
-        if st_fwd != st_rev {
+        let st_oracle = oracle::ref_run_status(&origin_recs, "r1");
+        if st_fwd != st_rev || st_fwd != st_oracle {
             return Err(format!(
-                "O3 violation: eval_run_status not order-independent ({st_fwd:?} != {st_rev:?})"
+                "O3 violation: eval_run_status diverged (fwd={st_fwd:?} rev={st_rev:?} oracle={st_oracle:?})"
             ));
         }
         if matches!(st_fwd, RunStatus::NeedsReconcile { .. }) {
             events.run_needs_reconcile = 1;
         }
 
-        // O3: every cleanly pushed record must exist in origin unless explicitly deleted by hostile
-        // `DropBaseRecord` (in which case O1 `verify_range` over `origin.commits` MUST refuse it!).
+        // O3: real fresh-clone equivalence (`#52`) — spawning a brand-new clone from `origin`
+        // must see every cleanly pushed record (catching local-cache bugs, dropped refutations,
+        // and broken fresh clones without any FaultMode branching in the harness!).
+        let fresh_clone = CloneState::from_origin(&self.origin, 99);
+        if fresh_clone.records != self.origin.head().records {
+            return Err(String::from(
+                "O3 violation: fresh clone records diverged from origin head",
+            ));
+        }
         let mut origin_corrupt = Vec::new();
         let mut origin_chain: Vec<CommitSnapshot> = Vec::with_capacity(self.origin.commits.len());
         for c in &self.origin.commits {
             let (recs, mut c_corrupt) = parse_record_map_with_corrupt(&c.records);
             origin_corrupt.append(&mut c_corrupt);
-            origin_chain.push(CommitSnapshot { records: recs });
+            let parents = c.parents.iter().map(|p| format!("c{p}")).collect();
+            origin_chain.push(CommitSnapshot::node(format!("c{}", c.id), parents, recs));
         }
         let origin_verdict = verify_range(
             &origin_chain,
@@ -997,10 +1171,10 @@ impl MemWorld {
         );
         for pushed_id in &self.pushed_clean_ids {
             let key = format!("{pushed_id}.json");
-            if !self.origin.head().records.contains_key(&key) {
+            if !fresh_clone.records.contains_key(&key) {
                 if !self.hostile_dropped_ids.contains(pushed_id) {
                     return Err(format!(
-                        "O3 violation: pushed record {pushed_id} missing from origin (lost on ephemeral vanish)"
+                        "O3 violation: pushed record {pushed_id} missing from fresh clone (lost on ephemeral vanish)"
                     ));
                 } else if origin_verdict.ok {
                     return Err(format!(
@@ -1012,17 +1186,17 @@ impl MemWorld {
 
         for rec in &origin_recs {
             for pin in &rec.pins {
-                let st = evaluate_pin(
-                    pin,
-                    self.origin
-                        .head()
-                        .tree_files
-                        .get(&pin.path)
-                        .map(Vec::as_slice),
-                );
-                if !self.origin.head().tree_files.contains_key(&pin.path) && st != PinStatus::Gone {
-                    return Err(String::from(
-                        "O2 violation: missing file did not yield Gone",
+                let live = self
+                    .origin
+                    .head()
+                    .tree_files
+                    .get(&pin.path)
+                    .map(Vec::as_slice);
+                let st = evaluate_pin(pin, live);
+                let ref_st = oracle::ref_pin_status(pin, live);
+                if st != ref_st {
+                    return Err(format!(
+                        "O2 violation: evaluate_pin ({st:?}) != oracle ({ref_st:?})"
                     ));
                 }
             }
@@ -1048,26 +1222,56 @@ impl MemWorld {
             MachineId::Space => &self.space_dropped_base,
         };
 
-        // AS2: if `.tmp-*` debris was injected and NOT filtered by reader, fail RED (`#49`)!
+        // AS2: `.tmp-*` debris must be filtered by reader (`#49`) AND crashes must never leave
+        // unexpected corrupt final files (`#52`)!
         let has_tmp = st.records.keys().any(|k| k.starts_with(".tmp-"));
         if has_tmp && corrupt_files.iter().any(|f| f.starts_with(".tmp-")) {
             return Err(format!(
                 "AS2 violation on {machine:?}: reader did not ignore .tmp-* crash debris"
             ));
         }
+        for cf in &corrupt_files {
+            if !cf.starts_with(".tmp-")
+                && !tampered.contains(cf)
+                && !self.hostile_corrupt_files.contains(cf)
+            {
+                return Err(format!(
+                    "AS2 violation on {machine:?}: crash left corrupt final file {cf}"
+                ));
+            }
+        }
 
-        // O1: verify_range over full commit chain from origin commit 0..=head + local working tree,
-        // including any corrupt/unparseable final `.json` file present in ANY commit of the range!
+        // O3: synced clean clone must contain all committed records from origin head (`#52`).
+        if st.synced_origin_commit == self.origin.head().id
+            && dropped.is_empty()
+            && tampered.is_empty()
+        {
+            for key in self.origin.head().records.keys() {
+                if !st.records.contains_key(key) {
+                    return Err(format!(
+                        "O3 violation on {machine:?}: synced clone missing committed record {key}"
+                    ));
+                }
+            }
+        }
+
+        // O1: verify_range over this clone's fetched commit DAG `0..=synced_origin_commit` + local working tree (`#54`).
         let mut all_corrupt = corrupt_files.clone();
-        let mut commits: Vec<CommitSnapshot> = Vec::with_capacity(self.origin.commits.len() + 1);
-        for c in &self.origin.commits {
+        let synced_end = st
+            .synced_origin_commit
+            .min(self.origin.commits.len().saturating_sub(1));
+        let mut commits: Vec<CommitSnapshot> = Vec::with_capacity(synced_end + 2);
+        for c in &self.origin.commits[..=synced_end] {
             let (recs, mut c_corrupt) = parse_record_map_with_corrupt(&c.records);
             all_corrupt.append(&mut c_corrupt);
-            commits.push(CommitSnapshot { records: recs });
+            let parents = c.parents.iter().map(|p| format!("c{p}")).collect();
+            commits.push(CommitSnapshot::node(format!("c{}", c.id), parents, recs));
         }
-        commits.push(CommitSnapshot {
-            records: head_stored.clone(),
-        });
+        commits.push(CommitSnapshot::node(
+            "wt",
+            vec![format!("c{synced_end}")],
+            head_stored.clone(),
+        ));
 
         let verdict = verify_range(&commits, &all_corrupt, &st.tree_files, fault);
         if (!tampered.is_empty() || !corrupt_files.is_empty()) && verdict.ok {
@@ -1080,17 +1284,60 @@ impl MemWorld {
                 "O1 violation on {machine:?}: verify_range accepted dropped base records {dropped:?}"
             ));
         }
+        let ref_verify = oracle::ref_verify_ok(&commits, &all_corrupt, &st.tree_files);
+        if verdict.ok != ref_verify {
+            return Err(format!(
+                "O1 oracle mismatch on {machine:?}: verify_range.ok={} != oracle={ref_verify} ({:?})",
+                verdict.ok, verdict.failures
+            ));
+        }
 
-        if matches!(
-            eval_run_status(&head_recs, "r1"),
-            RunStatus::NeedsReconcile { .. }
-        ) {
+        self.check_machine_against_oracle(
+            machine,
+            &head_stored,
+            &head_recs,
+            &corrupt_files,
+            fault,
+            events,
+        )
+    }
+
+    fn check_machine_against_oracle(
+        &self,
+        machine: MachineId,
+        head_stored: &[StoredRecord],
+        head_recs: &[PlaneARecord],
+        corrupt_files: &[String],
+        fault: FaultMode,
+        events: &mut StepEvents,
+    ) -> Result<(), String> {
+        let st = self.clone_ref(machine);
+        let run_st = eval_run_status(head_recs, "r1");
+        let ref_run = oracle::ref_run_status(head_recs, "r1");
+        if run_st != ref_run {
+            return Err(format!(
+                "O3 oracle mismatch on {machine:?}: eval_run_status={run_st:?} != oracle={ref_run:?}"
+            ));
+        }
+        if matches!(run_st, RunStatus::NeedsReconcile { .. }) {
             events.run_needs_reconcile = 1;
         }
 
-        let evaluated = eval_dag(&head_recs, &st.tree_files);
-        for ev in evaluated.values() {
-            for (_, ps) in &ev.pin_statuses {
+        let evaluated = eval_dag(head_recs, &st.tree_files);
+        let ref_eval = oracle::ref_eval_standing(head_recs, &st.tree_files);
+        for (id, ev) in &evaluated {
+            let Some((ref_st, ref_res, ref_pins)) = ref_eval.get(id) else {
+                return Err(format!(
+                    "O2 oracle mismatch on {machine:?}: missing id {id}"
+                ));
+            };
+            let actual_pins: Vec<PinStatus> = ev.pin_statuses.iter().map(|(_, s)| *s).collect();
+            if ev.standing != *ref_st || ev.resolved != *ref_res || actual_pins != *ref_pins {
+                return Err(format!(
+                    "O2 oracle mismatch on {machine:?} for {id}: standing/resolved/pins diverged"
+                ));
+            }
+            for ps in actual_pins {
                 match ps {
                     PinStatus::Ok => events.saw_pin_ok = 1,
                     PinStatus::Moved { .. } => events.saw_pin_moved = 1,
@@ -1102,10 +1349,8 @@ impl MemWorld {
 
         let mut changed = BTreeSet::new();
         changed.insert(String::from("src/lib.rs"));
-        // Anchor base obligations to merge-base commit `c_0` so pushing a branch commit that drops
-        // a gate cannot erase the base anchor (`#43`).
-        let base_obs = &self.origin.commits[0].obligations;
-        let _impact = compute_impact(
+        let base_obs = &self.origin.commit_by_id(st.base_commit_id).obligations;
+        let impact = compute_impact(
             &changed,
             Boundary::Mutate,
             &evaluated,
@@ -1113,11 +1358,19 @@ impl MemWorld {
             &st.head_obligations,
             &st.tree_files,
         );
+        oracle::ref_check_impact(
+            &changed,
+            head_recs,
+            base_obs,
+            &st.head_obligations,
+            &st.tree_files,
+            &impact,
+        )?;
         self.check_gate_invariant(
             machine,
             &changed,
-            &head_stored,
-            &corrupt_files,
+            head_stored,
+            corrupt_files,
             &evaluated,
             fault,
             events,
@@ -1132,6 +1385,7 @@ impl MemWorld {
                     pkt.jsonl.len()
                 ));
             }
+            oracle::ref_check_packet(&evaluated, &pkt, budget)?;
         }
         Ok(())
     }
@@ -1148,7 +1402,7 @@ impl MemWorld {
         events: &mut StepEvents,
     ) -> Result<(), String> {
         let st = self.clone_ref(machine);
-        let base_obs = &self.origin.commits[0].obligations;
+        let base_obs = &self.origin.commit_by_id(st.base_commit_id).obligations;
         let acks: &[AckLoosenedGate] = &[];
         let input = GateCheckInput {
             changed_paths: changed,
@@ -1161,36 +1415,48 @@ impl MemWorld {
             tree_files: &st.tree_files,
             fault,
         };
-        match admit_boundary(&input) {
+        let verdict = admit_boundary(&input);
+        match &verdict {
             GateAdmission::Allow { .. } => {
                 events.gate_allowed = 1;
                 if !corrupt_files.is_empty()
-                    || head_stored.iter().any(|sr| !is_record_authentic(sr))
+                    || head_stored.iter().any(|sr| !oracle::ref_is_authentic(sr))
                 {
                     return Err(format!(
                         "O2 violation on {machine:?}: gate admitted over tampered/corrupt ledger"
                     ));
                 }
                 let loosened =
-                    detect_loosened_gates(base_obs, &st.head_obligations, &st.tree_files);
+                    oracle::ref_loosened_gate_ids(base_obs, &st.head_obligations, &st.tree_files);
                 if !loosened.is_empty() {
                     return Err(format!(
                         "O2 violation on {machine:?}: gate admitted despite loosened base gates {loosened:?}"
                     ));
                 }
-                if !st.tree_files.contains_key("src/lib.rs") {
+                let mounts_lib = base_obs
+                    .iter()
+                    .chain(st.head_obligations.iter())
+                    .any(|o| o.mount_globs.iter().any(|g| g == "src/lib.rs"));
+                if mounts_lib && !st.tree_files.contains_key("src/lib.rs") {
                     return Err(format!(
                         "O2 violation on {machine:?}: gate admitted with missing mounted file src/lib.rs"
                     ));
                 }
+                let head_recs: Vec<PlaneARecord> =
+                    head_stored.iter().map(|s| s.record.clone()).collect();
+                let ref_eval = oracle::ref_eval_standing(&head_recs, &st.tree_files);
                 for ev in evaluated.values() {
-                    if ev.resolved {
+                    let Some((ref_standing, ref_resolved, ref_pins)) = ref_eval.get(&ev.record.id)
+                    else {
+                        continue;
+                    };
+                    if *ref_resolved {
                         continue;
                     }
-                    for (pin, st_pin) in &ev.pin_statuses {
+                    for (pin, st_pin) in ev.record.pins.iter().zip(ref_pins.iter()) {
                         if pin.path == "src/lib.rs"
                             && (matches!(st_pin, PinStatus::Stale | PinStatus::Gone)
-                                || ev.standing == Standing::No)
+                                || *ref_standing != Standing::Yes)
                         {
                             return Err(format!(
                                 "O2 violation on {machine:?}: gate admitted despite active bad pin/standing"
@@ -1198,36 +1464,35 @@ impl MemWorld {
                         }
                     }
                 }
-                let (eff_obs, _) = effective_obligations(
+                let oracle_allow = oracle::ref_gate_should_allow(
+                    changed,
+                    Boundary::Mutate,
                     base_obs,
                     &st.head_obligations,
-                    &st.tree_files,
                     acks,
-                    FaultMode::None,
+                    head_stored,
+                    corrupt_files,
+                    &st.tree_files,
                 );
-                if let Some(ob) = eff_obs.iter().find(|o| o.id == "unit") {
-                    let expected = compute_mounted_digest(&st.tree_files, &ob.mount_globs).to_hex();
-                    let expected_ob = obligation_digest(ob).to_hex();
-                    let genuine = head_stored.iter().any(|sr| {
-                        sr.record.kind == RecordKind::Evidence
-                            && is_record_authentic(sr)
-                            && sr.record.gate_receipt.as_ref().is_some_and(|gr| {
-                                gr.gate_id == "unit"
-                                    && gr.exit_zero
-                                    && gr.negative_control_refused
-                                    && gr.mounted_digest == expected
-                                    && gr.obligation_digest == expected_ob
-                            })
-                    });
-                    if !genuine {
-                        return Err(format!(
-                            "O2 violation on {machine:?}: gate admitted without genuine live-digest non-vacuous receipt"
-                        ));
-                    }
+                if !oracle_allow {
+                    return Err(format!(
+                        "O2 violation on {machine:?}: gate admitted without genuine live-digest non-vacuous receipt"
+                    ));
                 }
             }
             GateAdmission::Refuse { .. } => {
                 events.gate_refused = 1;
+                let oracle_allow = oracle::ref_gate_should_allow(
+                    changed,
+                    Boundary::Mutate,
+                    base_obs,
+                    &st.head_obligations,
+                    acks,
+                    head_stored,
+                    corrupt_files,
+                    &st.tree_files,
+                );
+                oracle::ref_check_gate_verdict(&verdict, oracle_allow)?;
             }
         }
         Ok(())
@@ -1295,4 +1560,75 @@ fn merge_three_way_map<V: Clone + PartialEq>(
         }
     }
     Ok(merged)
+}
+
+/// Line-level 3-way text merge for source files (`#60`): disjoint line edits on two clones merge
+/// cleanly into combined bytes just like real `git merge`!
+fn merge_three_way_text_map(
+    base: &BTreeMap<String, Vec<u8>>,
+    local: &BTreeMap<String, Vec<u8>>,
+    remote: &BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeMap<String, Vec<u8>>, ()> {
+    let mut all_keys: BTreeSet<&String> = BTreeSet::new();
+    all_keys.extend(base.keys());
+    all_keys.extend(local.keys());
+    all_keys.extend(remote.keys());
+
+    let mut merged = BTreeMap::new();
+    for k in all_keys {
+        let o = base.get(k);
+        let l = local.get(k);
+        let r = remote.get(k);
+        if l == r {
+            if let Some(v) = l {
+                merged.insert(k.clone(), v.clone());
+            }
+        } else if l == o {
+            if let Some(v) = r {
+                merged.insert(k.clone(), v.clone());
+            }
+        } else if r == o {
+            if let Some(v) = l {
+                merged.insert(k.clone(), v.clone());
+            }
+        } else if let (Some(ob), Some(lb), Some(rb)) = (o, l, r)
+            && let Some(combined) = merge_three_way_lines(ob, lb, rb)
+        {
+            merged.insert(k.clone(), combined);
+        } else {
+            return Err(());
+        }
+    }
+    Ok(merged)
+}
+
+/// Line-by-line 3-way merge for UTF-8 files with disjoint single-line edits (`#60`).
+pub fn merge_three_way_lines(base: &[u8], local: &[u8], remote: &[u8]) -> Option<Vec<u8>> {
+    let (Ok(bs), Ok(ls), Ok(rs)) = (
+        std::str::from_utf8(base),
+        std::str::from_utf8(local),
+        std::str::from_utf8(remote),
+    ) else {
+        return None;
+    };
+    let b_lines: Vec<&str> = bs.split_inclusive('\n').collect();
+    let l_lines: Vec<&str> = ls.split_inclusive('\n').collect();
+    let r_lines: Vec<&str> = rs.split_inclusive('\n').collect();
+    if b_lines.len() != l_lines.len() || b_lines.len() != r_lines.len() {
+        return None;
+    }
+    let mut out = String::new();
+    for i in 0..b_lines.len() {
+        let (bl, ll, rl) = (b_lines[i], l_lines[i], r_lines[i]);
+        if ll == rl {
+            out.push_str(ll);
+        } else if ll == bl {
+            out.push_str(rl);
+        } else if rl == bl {
+            out.push_str(ll);
+        } else {
+            return None;
+        }
+    }
+    Some(out.into_bytes())
 }

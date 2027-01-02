@@ -1,0 +1,62 @@
+{
+  "version": 4,
+  "allow": [
+    {
+      "id": "refused",
+      "reason": "Defines what the Attack_* witnesses show: the commit can be submitted now, `verify` says no, and `main` does not move. Nothing in it constrains a check."
+    },
+    {
+      "id": "refusedOnlyByAncestry",
+      "reason": "Used only by the Attack_* and HappyPath_* witnesses, to say that exactly one guard refuses the submitted commit. Nothing in it constrains the adversary or a check."
+    },
+    {
+      "id": "refusedOnlyByPlaneB",
+      "reason": "Used only by the Attack_* and HappyPath_* witnesses, to say that exactly one guard refuses the submitted commit. Nothing in it constrains the adversary or a check."
+    },
+    {
+      "id": "refusedOnlyByPlaneA",
+      "reason": "Used only by the Attack_* and HappyPath_* witnesses, to say that exactly one guard refuses the submitted commit. Nothing in it constrains the adversary or a check."
+    },
+    {
+      "id": "refusedOnlyBySignatureEpoch",
+      "reason": "Used only by the Attack_* and HappyPath_* witnesses, to say that exactly one guard refuses the submitted commit. Nothing in it constrains the adversary or a check."
+    },
+    {
+      "id": "refusedOnlyByObligations",
+      "reason": "Used only by the Attack_* and HappyPath_* witnesses, to say that exactly one guard refuses the submitted commit. Nothing in it constrains the adversary or a check."
+    },
+    {
+      "id": "approvalMatches",
+      "reason": "Used only by the Attack_* and HappyPath_* witnesses, to say that exactly one guard refuses the submitted commit. Nothing in it constrains the adversary or a check."
+    },
+    {
+      "assert": "TargetTipNeverDivergesFromAncestry",
+      "conjunct": 1,
+      "flag": "conjunct-core-size<=3",
+      "reason": "Narrow lemma: one single-step guard (isAncestor) composes over every merge into a statement about all former tips. The core is that guard, the merge step and the trace."
+    },
+    {
+      "assert": "TargetTipNeverDivergesFromAncestry",
+      "conjunct": 1,
+      "flag": "conjunct-implies-core",
+      "reason": "The closure of the ancestry guard over the whole history contains the single step, so the two are equivalent on traces. It says no more than that the guard holds at every merge. Conjunct 2 is the independent consequence: it also needs an acyclic history."
+    },
+    {
+      "assert": "ProhibitedGateFreezesItsClosure",
+      "flag": "assert-implies-core",
+      "reason": "Equivalent on traces to the refusal of every owed prohibited gate. It says no more than that the refusal holds at every merge, also in the merge that removes the gate (the policy of base decides, not the policy of head)."
+    },
+    {
+      "assert": "RevokedKeyLosesItsPastAuthority",
+      "conjunct": 1,
+      "flag": "conjunct-core-size<=3",
+      "reason": "Narrow lemma: it needs revocations to be permanent over every later policy change (keyEpochsPreserved#2), and the rank rule, which the referee counts on the side of the assert (ranked, isVerified)."
+    },
+    {
+      "assert": "KeyOutsideActiveSetSignsNothingNew",
+      "conjunct": 2,
+      "flag": "conjunct-core-size<=3",
+      "reason": "Narrow lemma: the admission rule for new signed records, applied to every later merge, keeps an inactive key out of everything a verified record rests on. The view of the ledger (isVerified, isActive) is counted on the side of the assert."
+    }
+  ]
+}

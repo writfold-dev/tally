@@ -1,0 +1,18 @@
+[package]
+name = "tally-v1-world-sketch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Step-4b design-stage executable multi-machine world sketch for tally v1"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[dev-dependencies]
+proptest = "1"

@@ -1,0 +1,48 @@
+variants = []
+outside_actor_steps = [
+  "OutsideEditFile",
+  "OutsideShiftSlice",
+  "OutsideDeleteFile",
+  "OutsideTamperRecord",
+  "OutsideDropRecord",
+]
+stutter_steps = ["Stutter"]
+fallback_steps = []
+
+[m3]
+action_atoms = 1
+action_steps = 1
+
+[checks.O1_AcyclicAndVerifyHonest]
+protected_pred = "some World.verified"
+outside_move = "some r: Record | OutsideTamperRecord[r] or OutsideDropRecord[r]"
+mechanism_preds = ["AppendRecord", "VerifyRange"]
+
+[checks.O2_GateAdmissionSound]
+protected_pred = "some World.admitted"
+outside_move = "some p: Path, h: BlobHash | OutsideEditFile[p, h]"
+mechanism_preds = ["RunGate", "GateCheck"]
+
+[[charter]]
+id = "AppendRecord"
+kind = "clause"
+ground_kind = "check"
+ground_name = "O1_AcyclicAndVerifyHonest"
+
+[[charter]]
+id = "VerifyRange"
+kind = "clause"
+ground_kind = "check"
+ground_name = "O1_AcyclicAndVerifyHonest"
+
+[[charter]]
+id = "RunGate"
+kind = "clause"
+ground_kind = "check"
+ground_name = "O2_GateAdmissionSound"
+
+[[charter]]
+id = "GateCheck"
+kind = "clause"
+ground_kind = "check"
+ground_name = "O2_GateAdmissionSound"

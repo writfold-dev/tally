@@ -170,11 +170,8 @@ pub fn ref_verify_ok(
     corrupt_files: &[String],
     tree_files: &BTreeMap<String, Vec<u8>>,
 ) -> bool {
-    if !corrupt_files.is_empty() {
-        return false;
-    }
     if commits.is_empty() {
-        return true;
+        return corrupt_files.is_empty();
     }
     let mut maps: Vec<BTreeMap<String, PlaneARecord>> = Vec::with_capacity(commits.len());
     for snap in commits {
@@ -187,6 +184,18 @@ pub fn ref_verify_ok(
             map.insert(sr.record.id.clone(), sr.record.clone());
         }
         maps.push(map);
+    }
+    let acked_quarantines: BTreeSet<&str> = maps
+        .last()
+        .into_iter()
+        .flat_map(|m| m.values())
+        .filter_map(|r| r.quarantine_ack.as_deref())
+        .collect();
+    for fname in corrupt_files {
+        if fname.starts_with(".quarantine-") && acked_quarantines.contains(fname.as_str()) {
+            continue;
+        }
+        return false;
     }
     let has_dag_parents = commits.iter().any(|c| !c.parents.is_empty());
     if has_dag_parents {
@@ -427,6 +436,35 @@ fn ref_mounted_digest_hex(
     sha256(&buf).to_hex()
 }
 
+fn ref_effective_obligations(
+    base_obs: &[Obligation],
+    head_obs: &[Obligation],
+    loosened: &BTreeSet<(String, String, String)>,
+    acks: &[AckLoosenedGate],
+) -> Vec<Obligation> {
+    let mut eff = Vec::new();
+    let mut seen = BTreeSet::new();
+    for h in head_obs {
+        eff.push(h.clone());
+        seen.insert((h.id.clone(), h.boundary));
+    }
+    for b in base_obs {
+        let k = (b.id.clone(), b.boundary);
+        if !seen.contains(&k) {
+            let acked = loosened.iter().any(|(gid, bdig, hdig)| {
+                gid == &b.id
+                    && acks.iter().any(|a| {
+                        &a.gate_id == gid && &a.base_digest == bdig && &a.head_digest == hdig
+                    })
+            });
+            if !acked {
+                eff.push(b.clone());
+            }
+        }
+    }
+    eff
+}
+
 /// Independent `gate check` decision (`W9`, O2).
 #[allow(clippy::too_many_arguments)]
 pub fn ref_gate_should_allow(
@@ -439,7 +477,17 @@ pub fn ref_gate_should_allow(
     corrupt: &[String],
     tree_files: &BTreeMap<String, Vec<u8>>,
 ) -> bool {
-    if !corrupt.is_empty() || stored.iter().any(|sr| !ref_is_authentic(sr)) {
+    if stored.iter().any(|sr| !ref_is_authentic(sr)) {
+        return false;
+    }
+    let acked_quarantines: BTreeSet<&str> = stored
+        .iter()
+        .filter_map(|sr| sr.record.quarantine_ack.as_deref())
+        .collect();
+    for fname in corrupt {
+        if fname.starts_with(".quarantine-") && acked_quarantines.contains(fname.as_str()) {
+            continue;
+        }
         return false;
     }
     let loosened = ref_loosened_gate_ids(base_obs, head_obs, tree_files);
@@ -475,26 +523,7 @@ pub fn ref_gate_should_allow(
         }
     }
 
-    let mut eff = Vec::new();
-    let mut seen = BTreeSet::new();
-    for h in head_obs {
-        eff.push(h.clone());
-        seen.insert((h.id.clone(), h.boundary));
-    }
-    for b in base_obs {
-        let k = (b.id.clone(), b.boundary);
-        if !seen.contains(&k) {
-            let acked = loosened.iter().any(|(gid, bdig, hdig)| {
-                gid == &b.id
-                    && acks.iter().any(|a| {
-                        &a.gate_id == gid && &a.base_digest == bdig && &a.head_digest == hdig
-                    })
-            });
-            if !acked {
-                eff.push(b.clone());
-            }
-        }
-    }
+    let eff = ref_effective_obligations(base_obs, head_obs, &loosened, acks);
 
     for ob in &eff {
         if ob.boundary != boundary
@@ -690,46 +719,114 @@ pub fn ref_check_packet(
     }
 
     let mut last_tier = 0u8;
-    for (line, id) in parsed_lines.iter().zip(pkt.record_ids.iter()) {
-        if &line.record_id != id {
-            return Err(format!(
-                "O3 oracle mismatch: packet line record_id {} != {}",
-                line.record_id, id
-            ));
-        }
-        let Some(ev) = evaluated.get(id) else {
-            return Err(format!("O3 oracle mismatch: unknown packet record {id}"));
-        };
-        let is_reconcile = ev.record.run_event.as_ref().is_some_and(|re| {
-            matches!(
-                ref_run_status(&raw_recs, &re.run_id),
-                RunStatus::NeedsReconcile { .. }
-            )
-        });
-        let has_bad_pin = !ev.resolved
-            && ev
-                .pin_statuses
-                .iter()
-                .any(|(_, s)| matches!(s, PinStatus::Stale | PinStatus::Gone));
-        let expected_tier = if is_reconcile {
-            0
-        } else if ev.record.kind == RecordKind::Task {
-            1
-        } else if has_bad_pin {
-            2
-        } else if ev.record.kind == RecordKind::Refutation {
-            3
-        } else if ev.record.kind == RecordKind::Claim {
-            4
-        } else {
-            5
-        };
-        if expected_tier < last_tier {
-            return Err(format!(
-                "O3 oracle mismatch: packet tier regressed ({expected_tier} < {last_tier}) at {id}"
-            ));
-        }
-        last_tier = expected_tier;
+    for ((raw_line, line), id) in item_lines
+        .iter()
+        .zip(parsed_lines.iter())
+        .zip(pkt.record_ids.iter())
+    {
+        last_tier = ref_check_packet_line(raw_line, line, id, evaluated, &raw_recs, last_tier)?;
     }
     Ok(())
+}
+
+fn ref_check_packet_line(
+    raw_line: &str,
+    line: &PacketLineV1,
+    id: &str,
+    evaluated: &BTreeMap<String, EvaluatedRecord>,
+    raw_recs: &[PlaneARecord],
+    last_tier: u8,
+) -> Result<u8, String> {
+    if line.schema != "tally.packet.v1" {
+        return Err(format!(
+            "O3 oracle mismatch: bad packet schema {}",
+            line.schema
+        ));
+    }
+    if line.record_id != id {
+        return Err(format!(
+            "O3 oracle mismatch: packet line record_id {} != {id}",
+            line.record_id
+        ));
+    }
+    if line.bytes != raw_line.len() + 1 {
+        return Err(format!(
+            "O3 oracle mismatch: packet line bytes {} != {}",
+            line.bytes,
+            raw_line.len() + 1
+        ));
+    }
+    let Some(ev) = evaluated.get(id) else {
+        return Err(format!("O3 oracle mismatch: unknown packet record {id}"));
+    };
+    if line.kind != ev.record.kind.as_str() {
+        return Err(format!(
+            "O3 oracle mismatch: packet line kind {} != {}",
+            line.kind,
+            ev.record.kind.as_str()
+        ));
+    }
+    if line.standing != ev.standing.as_str() {
+        return Err(format!(
+            "O3 oracle mismatch: packet line standing {} != {} for {id}",
+            line.standing,
+            ev.standing.as_str()
+        ));
+    }
+    let is_reconcile = ev.record.run_event.as_ref().is_some_and(|re| {
+        matches!(
+            ref_run_status(raw_recs, &re.run_id),
+            RunStatus::NeedsReconcile { .. }
+        )
+    });
+    let has_bad_pin = !ev.resolved
+        && ev
+            .pin_statuses
+            .iter()
+            .any(|(_, s)| matches!(s, PinStatus::Stale | PinStatus::Gone));
+    let expected_tier = if is_reconcile {
+        0
+    } else if ev.record.kind == RecordKind::Task {
+        1
+    } else if has_bad_pin {
+        2
+    } else if ev.record.kind == RecordKind::Refutation {
+        3
+    } else if ev.record.kind == RecordKind::Claim {
+        4
+    } else {
+        5
+    };
+    if line.tier != expected_tier {
+        return Err(format!(
+            "O3 oracle mismatch: packet line tier {} != expected {expected_tier} for {id}",
+            line.tier
+        ));
+    }
+    if expected_tier < last_tier {
+        return Err(format!(
+            "O3 oracle mismatch: packet tier regressed ({expected_tier} < {last_tier}) at {id}"
+        ));
+    }
+    let expected_summary = match &ev.record.supersede_reason {
+        Some(reason) if !reason.trim().is_empty() => {
+            format!("{} [supersede: {}]", ev.record.summary, reason)
+        }
+        _ => ev.record.summary.clone(),
+    };
+    if line.summary != expected_summary {
+        if !line.summary.ends_with("...") {
+            return Err(format!(
+                "O3 oracle mismatch: truncated packet summary for {id} missing '...' suffix: {:?}",
+                line.summary
+            ));
+        }
+        let prefix = &line.summary[..line.summary.len() - 3];
+        if !expected_summary.starts_with(prefix) {
+            return Err(format!(
+                "O3 oracle mismatch: truncated packet summary prefix mismatch for {id}"
+            ));
+        }
+    }
+    Ok(expected_tier)
 }

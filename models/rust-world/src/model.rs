@@ -464,6 +464,8 @@ pub struct PlaneARecord {
     pub supersedes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersede_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quarantine_ack: Option<String>,
     pub created_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_receipt: Option<GateReceiptData>,
@@ -509,6 +511,7 @@ impl PlaneARecord {
             pins,
             supersedes: Vec::new(),
             supersede_reason: None,
+            quarantine_ack: None,
             created_seq,
             gate_receipt: None,
             run_event: None,
@@ -529,6 +532,13 @@ impl PlaneARecord {
     #[must_use]
     pub fn with_supersede_reason(mut self, reason: impl Into<String>) -> Self {
         self.supersede_reason = Some(reason.into());
+        self.id = compute_record_id(&self).to_hex();
+        self
+    }
+
+    #[must_use]
+    pub fn with_quarantine_ack(mut self, quarantine_filename: impl Into<String>) -> Self {
+        self.quarantine_ack = Some(quarantine_filename.into());
         self.id = compute_record_id(&self).to_hex();
         self
     }
@@ -574,6 +584,14 @@ pub fn encode_canonical(rec: &PlaneARecord) -> Vec<u8> {
         Some(reason) => {
             buf.push(1);
             push_lp(&mut buf, reason.as_bytes());
+        }
+    }
+
+    match &rec.quarantine_ack {
+        None => buf.push(0),
+        Some(qname) => {
+            buf.push(1);
+            push_lp(&mut buf, qname.as_bytes());
         }
     }
 
@@ -948,12 +966,12 @@ pub fn verify_range(
     fault: FaultMode,
 ) -> VerifyVerdict {
     let mut failures = Vec::new();
-    for fname in corrupt_final_files {
-        failures.push(VerifyFailure::CorruptRecordFile {
-            filename: fname.clone(),
-        });
-    }
     let Some(head_snap) = commits.last() else {
+        for fname in corrupt_final_files {
+            failures.push(VerifyFailure::CorruptRecordFile {
+                filename: fname.clone(),
+            });
+        }
         return VerifyVerdict {
             ok: failures.is_empty(),
             failures,
@@ -962,6 +980,21 @@ pub fn verify_range(
 
     let validated_commits = validate_commit_chain(commits, fault, &mut failures);
     let valid_head = validated_commits.last().cloned().unwrap_or_default();
+
+    // `#63`: a `.quarantine-*` loss stays red UNTIL explicitly acknowledged by an authentic record
+    // carrying `quarantine_ack == Some(fname)` in `valid_head`.
+    let acked_quarantines: BTreeSet<&str> = valid_head
+        .values()
+        .filter_map(|r| r.quarantine_ack.as_deref())
+        .collect();
+    for fname in corrupt_final_files {
+        if fname.starts_with(".quarantine-") && acked_quarantines.contains(fname.as_str()) {
+            continue;
+        }
+        failures.push(VerifyFailure::CorruptRecordFile {
+            filename: fname.clone(),
+        });
+    }
     check_parents_and_cycles(&valid_head, &mut failures);
 
     let head_vec: Vec<PlaneARecord> = valid_head.values().cloned().collect();
@@ -1530,8 +1563,17 @@ pub struct GateCheckInput<'a> {
 pub fn admit_boundary(input: &GateCheckInput<'_>) -> GateAdmission {
     let mut reasons = Vec::new();
 
-    // 1. Refuse any tampered/corrupt store BEFORE evaluating standing (`#42` Schedule 1).
+    // 1. Refuse any tampered/corrupt/unacknowledged-quarantine store BEFORE evaluating standing (`#42`, `#63`).
+    let acked_quarantines: BTreeSet<&str> = input
+        .stored_records
+        .iter()
+        .filter(|sr| is_record_authentic(sr))
+        .filter_map(|sr| sr.record.quarantine_ack.as_deref())
+        .collect();
     for fname in input.corrupt_final_files {
+        if fname.starts_with(".quarantine-") && acked_quarantines.contains(fname.as_str()) {
+            continue;
+        }
         reasons.push(format!("corrupt-record:{fname}"));
     }
     for sr in input.stored_records {
@@ -1935,4 +1977,227 @@ pub fn project_packet(
         record_ids: selected,
         jsonl,
     }
+}
+
+/// Result of `tally find --why <path>:<line>` (`#63`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhyMatch {
+    pub record_id: String,
+    pub kind: RecordKind,
+    pub standing: Standing,
+    pub pin_status: PinStatus,
+}
+
+/// Map a 1-based line number in `path` to every record whose `SlicePin` overlaps that line
+/// (accounting for `PinStatus::Moved` byte shifts, `#63`).
+pub fn find_why(
+    evaluated: &BTreeMap<String, EvaluatedRecord>,
+    tree_files: &BTreeMap<String, Vec<u8>>,
+    path: &str,
+    line_1based: usize,
+) -> Vec<WhyMatch> {
+    if line_1based == 0 {
+        return Vec::new();
+    }
+    let Some(bytes) = tree_files.get(path) else {
+        return Vec::new();
+    };
+    let mut cur_line = 1usize;
+    let mut line_lo = 0usize;
+    let mut line_hi = bytes.len();
+    let mut found_line = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if cur_line == line_1based && !found_line {
+            line_lo = idx;
+            found_line = true;
+        }
+        if b == b'\n' {
+            if cur_line == line_1based {
+                line_hi = idx + 1;
+                break;
+            }
+            cur_line += 1;
+        }
+    }
+    if !found_line {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for ev in evaluated.values() {
+        for (pin, status) in &ev.pin_statuses {
+            if pin.path != path {
+                continue;
+            }
+            let (pin_lo, pin_hi) = match *status {
+                PinStatus::Moved {
+                    new_byte_lo,
+                    new_byte_hi,
+                } => (new_byte_lo as usize, new_byte_hi as usize),
+                _ => (pin.byte_lo as usize, pin.byte_hi as usize),
+            };
+            if pin_lo < line_hi && line_lo < pin_hi {
+                out.push(WhyMatch {
+                    record_id: ev.record.id.clone(),
+                    kind: ev.record.kind,
+                    standing: ev.standing,
+                    pin_status: *status,
+                });
+                break;
+            }
+        }
+    }
+    out.sort_by(|a, b| a.record_id.cmp(&b.record_id));
+    out
+}
+
+/// Real serialized `tally.impact.v1` JSONL line (`#63` item 6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImpactLineV1 {
+    pub schema: String,
+    pub boundary: String,
+    pub record_id: String,
+    pub standing: String,
+    pub direct: bool,
+    pub loosened_gates: Vec<LoosenedGate>,
+}
+
+/// Real serialized `tally.admission.v1` JSONL line (`#63` item 6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionLineV1 {
+    pub schema: String,
+    pub boundary: String,
+    pub allowed: bool,
+    pub reasons: Vec<String>,
+    pub loosened_gates: Vec<LoosenedGate>,
+}
+
+/// Real serialized 7-field `collet.loc.v1` JSONL line (`#63` item 6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColletLocV1 {
+    pub schema: String,
+    pub path: String,
+    pub line: usize,
+    pub col: usize,
+    pub severity: String,
+    pub code: String,
+    pub text: String,
+}
+
+const fn boundary_str(b: Boundary) -> &'static str {
+    match b {
+        Boundary::Mutate => "mutate",
+        Boundary::Commit => "commit",
+        Boundary::Merge => "merge",
+    }
+}
+
+/// Render `tally.impact.v1` JSONL lines (`#63`).
+pub fn render_impact_jsonl(
+    boundary: Boundary,
+    changed_paths: &BTreeSet<String>,
+    evaluated: &BTreeMap<String, EvaluatedRecord>,
+    report: &ImpactReport,
+) -> String {
+    let mut out = String::new();
+    for id in &report.affected_records {
+        if let Some(ev) = evaluated.get(id) {
+            let direct = ev
+                .pin_statuses
+                .iter()
+                .any(|(p, _)| changed_paths.contains(&p.path));
+            let line = ImpactLineV1 {
+                schema: String::from("tally.impact.v1"),
+                boundary: String::from(boundary_str(boundary)),
+                record_id: id.clone(),
+                standing: String::from(ev.standing.as_str()),
+                direct,
+                loosened_gates: report.loosened_gates.clone(),
+            };
+            if let Ok(j) = serde_json::to_string(&line) {
+                out.push_str(&j);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// Render `tally.admission.v1` JSONL line (`#63`).
+pub fn render_admission_jsonl(boundary: Boundary, admission: &GateAdmission) -> String {
+    let line = match admission {
+        GateAdmission::Allow { .. } => AdmissionLineV1 {
+            schema: String::from("tally.admission.v1"),
+            boundary: String::from(boundary_str(boundary)),
+            allowed: true,
+            reasons: Vec::new(),
+            loosened_gates: Vec::new(),
+        },
+        GateAdmission::Refuse {
+            reasons,
+            loosened_gates,
+        } => AdmissionLineV1 {
+            schema: String::from("tally.admission.v1"),
+            boundary: String::from(boundary_str(boundary)),
+            allowed: false,
+            reasons: reasons.clone(),
+            loosened_gates: loosened_gates.clone(),
+        },
+    };
+    let mut out = serde_json::to_string(&line).unwrap_or_default();
+    out.push('\n');
+    out
+}
+
+/// Render `collet.loc.v1` JSONL lines for stale/gone/moved pins (`#63`).
+pub fn render_stale_locs_jsonl(
+    evaluated: &BTreeMap<String, EvaluatedRecord>,
+    tree_files: &BTreeMap<String, Vec<u8>>,
+) -> String {
+    let mut out = String::new();
+    for ev in evaluated.values() {
+        for (pin, st) in &ev.pin_statuses {
+            let (sev, code, offset) = match *st {
+                PinStatus::Ok => continue,
+                PinStatus::Moved { new_byte_lo, .. } => ("info", "PIN_MOVED", new_byte_lo as usize),
+                PinStatus::Stale => ("warning", "PIN_STALE", pin.byte_lo as usize),
+                PinStatus::Gone => ("error", "PIN_GONE", 0usize),
+            };
+            let (line, col) = tree_files
+                .get(&pin.path)
+                .map_or((1, 1), |b| byte_offset_to_line_col(b, offset));
+            let loc = ColletLocV1 {
+                schema: String::from("collet.loc.v1"),
+                path: pin.path.clone(),
+                line,
+                col,
+                severity: String::from(sev),
+                code: String::from(code),
+                text: format!("{}: {}", ev.record.id, ev.record.summary),
+            };
+            if let Ok(j) = serde_json::to_string(&loc) {
+                out.push_str(&j);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+fn byte_offset_to_line_col(bytes: &[u8], offset: usize) -> (usize, usize) {
+    let clamped = offset.min(bytes.len());
+    let mut line = 1usize;
+    let mut col = 1usize;
+    for &b in &bytes[..clamped] {
+        if b == b'\n' {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
 }

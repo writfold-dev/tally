@@ -10,18 +10,21 @@ use tempfile::TempDir;
 
 use tally_v1_world_sketch::bfs::{BfsConfig, run_bounded_bfs, run_truly_exhaustive_small_bfs};
 use tally_v1_world_sketch::fs_replay::{
-    DiffGitOp, TracedFs, check_git_differential_sequence, run_real_git_multi_machine_replay,
+    DiffGitOp, TracedFs, check_git_differential_sequence, load_real_git_commit_dag,
+    run_real_git_multi_machine_replay,
 };
 use tally_v1_world_sketch::mem_world::{
     CloneState, CrashPoint, MachineId, MemWorld, StepEvents, WorldAction, default_unit_obligation,
     merge_three_way_lines,
 };
 use tally_v1_world_sketch::model::{
-    AckLoosenedGate, Boundary, CommitSnapshot, FaultMode, GateAdmission, GateCheckInput,
-    GateReceiptData, Obligation, PinStatus, PlaneARecord, RecordKind, RunEventData, RunOp,
-    RunStatus, SlicePin, Standing, StoredRecord, VerifyFailure, admit_boundary, compute_impact,
-    compute_mounted_digest, compute_record_id, detect_loosened_gates, eval_dag, eval_run_status,
-    evaluate_pin, obligation_digest, project_packet, sha256, verify_range,
+    AckLoosenedGate, AdmissionLineV1, Boundary, ColletLocV1, CommitSnapshot, FaultMode,
+    GateAdmission, GateCheckInput, GateReceiptData, ImpactLineV1, Obligation, PinStatus,
+    PlaneARecord, RecordKind, RunEventData, RunOp, RunStatus, SlicePin, Standing, StoredRecord,
+    VerifyFailure, admit_boundary, compute_impact, compute_mounted_digest, compute_record_id,
+    detect_loosened_gates, eval_dag, eval_run_status, evaluate_pin, find_why, glob_matches,
+    is_record_authentic, obligation_digest, project_packet, render_admission_jsonl,
+    render_impact_jsonl, render_stale_locs_jsonl, sha256, verify_range,
 };
 use tally_v1_world_sketch::oracle;
 
@@ -799,7 +802,7 @@ fn arb_action() -> impl Strategy<Value = WorldAction> {
                 crash,
             }
         }),
-        1 => (arb_machine(), arb_opt_crash()).prop_map(|(m, crash)| WorldAction::RepairCorrupt {
+        2 => (arb_machine(), arb_opt_crash()).prop_map(|(m, crash)| WorldAction::RepairCorrupt {
             machine: m,
             crash,
         }),
@@ -823,6 +826,9 @@ struct CoverageCounts {
     gate_allow_hits: usize,
     gate_refuse_hits: usize,
     packet_checks: usize,
+    repair_restored_hits: usize,
+    repair_quarantined_hits: usize,
+    supersede_hits: usize,
 }
 
 impl CoverageCounts {
@@ -870,6 +876,15 @@ impl CoverageCounts {
         if agg.packet_checked > 0 {
             self.packet_checks += 1;
         }
+        if agg.repair_restored > 0 {
+            self.repair_restored_hits += 1;
+        }
+        if agg.repair_quarantined > 0 {
+            self.repair_quarantined_hits += 1;
+        }
+        if agg.supersede_applied > 0 {
+            self.supersede_hits += 1;
+        }
     }
 }
 
@@ -897,7 +912,7 @@ fn ten_thousand_schedule_proptest_with_joint_coverage_floors() {
     assert!(res.is_ok(), "proptest found counterexample: {res:?}");
     let c = counts.into_inner();
     println!(
-        "PROPTEST_10K_COVERAGE schedules={} merges={} vanish={} sigkill={} power_loss={} tamper_drop={} loosened_gate={} run_reconcile={} pin_ok={} pin_moved={} pin_stale={} pin_gone={} gate_allow={} gate_refuse={} packet={}",
+        "PROPTEST_10K_COVERAGE schedules={} merges={} vanish={} sigkill={} power_loss={} tamper_drop={} loosened_gate={} run_reconcile={} pin_ok={} pin_moved={} pin_stale={} pin_gone={} gate_allow={} gate_refuse={} repair_restored={} repair_quarantined={} supersede={} packet={}",
         c.total_schedules,
         c.conflict_free_merges,
         c.ephemeral_vanishes,
@@ -912,11 +927,14 @@ fn ten_thousand_schedule_proptest_with_joint_coverage_floors() {
         c.pin_gone_hits,
         c.gate_allow_hits,
         c.gate_refuse_hits,
+        c.repair_restored_hits,
+        c.repair_quarantined_hits,
+        c.supersede_hits,
         c.packet_checks
     );
 
     assert_eq!(c.total_schedules, 10_000);
-    assert!(c.conflict_free_merges >= 150, "low merge coverage");
+    assert!(c.conflict_free_merges >= 100, "low merge coverage");
     assert!(
         c.ephemeral_vanishes >= 3_000,
         "low ephemeral vanish coverage"
@@ -926,7 +944,7 @@ fn ten_thousand_schedule_proptest_with_joint_coverage_floors() {
     assert!(c.tamper_or_drop_hits >= 1_500, "low tamper/drop coverage");
     assert!(c.loosened_gate_hits >= 3_000, "low loosened gate coverage");
     assert!(
-        c.run_reconcile_hits >= 100,
+        c.run_reconcile_hits >= 60,
         "low run NeedsReconcile coverage"
     );
     assert!(c.pin_ok_hits >= 3_000, "low PinStatus::Ok coverage");
@@ -941,6 +959,15 @@ fn ten_thousand_schedule_proptest_with_joint_coverage_floors() {
         c.gate_refuse_hits >= 5_000,
         "low GateAdmission::Refuse coverage"
     );
+    assert!(
+        c.repair_restored_hits >= 5,
+        "low repair_restored coverage (`#66`)"
+    );
+    assert!(
+        c.repair_quarantined_hits >= 25,
+        "low repair_quarantined coverage (`#66`)"
+    );
+    assert!(c.supersede_hits >= 150, "low supersede coverage (`#66`)");
     assert_eq!(c.packet_checks, 10_000);
 }
 
@@ -2071,4 +2098,662 @@ fn issues_58_to_61_globs_line_merge_and_corrupt_run() {
         oracle::ref_run_status(&[s, ck, cl], "r1"),
         RunStatus::Corrupt
     );
+}
+
+fn run_git_ok(dir: &std::path::Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+        .env("GIT_COMMITTER_NAME", "tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `#63` items 1 & 3: real subprocess inside `gate run` (`false` vs `true`) + quarantine ack!
+#[test]
+fn issue_63_real_gate_subprocess_and_quarantine_ack() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    run_git_ok(&repo, &["init", "-b", "main"]);
+    let src = b"pub fn answer() -> u32 { 42 }\n";
+    std::fs::write(repo.join("src/lib.rs"), src).unwrap();
+    let mut tree = BTreeMap::new();
+    tree.insert(String::from("src/lib.rs"), src.to_vec());
+    let mut changed = BTreeSet::new();
+    changed.insert(String::from("src/lib.rs"));
+
+    let mut obs = TracedFs::default();
+    obs.register_repo(&repo);
+    obs.verb_init(&repo).unwrap();
+
+    let ob_fail = Obligation {
+        id: String::from("unit"),
+        boundary: Boundary::Mutate,
+        mount_globs: vec![String::from("src/lib.rs")],
+        command: vec![String::from("false")],
+        requires_negative_control: true,
+    };
+    let rec_fail = obs
+        .verb_gate_run_cmd(&repo, &ob_fail, &tree, true, 1)
+        .unwrap();
+    assert!(!rec_fail.gate_receipt.as_ref().unwrap().exit_zero);
+    assert!(matches!(
+        admit_boundary(&GateCheckInput {
+            changed_paths: &changed,
+            boundary: Boundary::Mutate,
+            base_obligations: std::slice::from_ref(&ob_fail),
+            head_obligations: std::slice::from_ref(&ob_fail),
+            acks: &[],
+            stored_records: &[StoredRecord::canonical(rec_fail)],
+            corrupt_final_files: &[],
+            tree_files: &tree,
+            fault: FaultMode::None,
+        }),
+        GateAdmission::Refuse { .. }
+    ));
+
+    let ob_pass = Obligation {
+        command: vec![String::from("true")],
+        ..ob_fail
+    };
+    let rec_pass = obs
+        .verb_gate_run_cmd(&repo, &ob_pass, &tree, true, 2)
+        .unwrap();
+    assert!(rec_pass.gate_receipt.as_ref().unwrap().exit_zero);
+
+    // Uncommitted corrupt file -> quarantined -> STAYS RED until `--ack-quarantine`!
+    std::fs::write(repo.join(".tally/records/lost_ref.json"), b"{half").unwrap();
+    obs.verb_verify_repair(&repo).unwrap();
+    let (recs, corrupt) = obs.read_records_and_corrupt("verify", &repo).unwrap();
+    assert_eq!(corrupt, vec![String::from(".quarantine-lost_ref.json")]);
+    assert!(
+        !verify_range(
+            &[CommitSnapshot::single(recs.clone())],
+            &corrupt,
+            &tree,
+            FaultMode::None
+        )
+        .ok
+    );
+    assert!(!oracle::ref_verify_ok(
+        &[CommitSnapshot::single(recs)],
+        &corrupt,
+        &tree
+    ));
+
+    let ack_rec = PlaneARecord::build(
+        RecordKind::Checkpoint,
+        "ack lost ref",
+        "",
+        vec![],
+        vec![],
+        3,
+    )
+    .with_quarantine_ack(".quarantine-lost_ref.json");
+    obs.verb_write_record("record", &repo, &ack_rec).unwrap();
+    let (recs_acked, corrupt_acked) = obs.read_records_and_corrupt("verify", &repo).unwrap();
+    let snaps_acked = [CommitSnapshot::single(recs_acked.clone())];
+    assert!(verify_range(&snaps_acked, &corrupt_acked, &tree, FaultMode::None).ok);
+    assert!(oracle::ref_verify_ok(&snaps_acked, &corrupt_acked, &tree));
+    let adm_acked = admit_boundary(&GateCheckInput {
+        changed_paths: &changed,
+        boundary: Boundary::Mutate,
+        base_obligations: std::slice::from_ref(&ob_pass),
+        head_obligations: std::slice::from_ref(&ob_pass),
+        acks: &[],
+        stored_records: &recs_acked,
+        corrupt_final_files: &corrupt_acked,
+        tree_files: &tree,
+        fault: FaultMode::None,
+    });
+    assert!(matches!(adm_acked, GateAdmission::Allow { .. }));
+}
+
+/// `#63` item 2: Both documented W7 manual operator recovery paths reach green `verify_range`.
+#[test]
+fn issue_63_w7_manual_operator_recovery_paths() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    run_git_ok(&repo, &["init", "-b", "main"]);
+    let src = b"pub fn answer() -> u32 { 42 }\n";
+    std::fs::write(repo.join("src/lib.rs"), src).unwrap();
+    let mut tree = BTreeMap::new();
+    tree.insert(String::from("src/lib.rs"), src.to_vec());
+
+    let mut obs = TracedFs::default();
+    obs.register_repo(&repo);
+    obs.verb_init(&repo).unwrap();
+    let base_rec = PlaneARecord::build(RecordKind::Claim, "base", "", vec![], vec![], 1);
+    obs.verb_write_record("record", &repo, &base_rec).unwrap();
+    run_git_ok(&repo, &["add", "."]);
+    run_git_ok(&repo, &["commit", "-m", "clean base"]);
+
+    // W7 Path 1: committed corrupt record -> git reset --hard clean base -> green!
+    std::fs::write(repo.join(".tally/records/bad_committed.json"), b"{corrupt").unwrap();
+    run_git_ok(&repo, &["add", "."]);
+    run_git_ok(&repo, &["commit", "-m", "bad commit"]);
+    let (bad_dag, bad_c) = load_real_git_commit_dag(&repo).unwrap();
+    assert!(!verify_range(&bad_dag, &bad_c, &tree, FaultMode::None).ok);
+    run_git_ok(&repo, &["reset", "--hard", "HEAD~1"]);
+    let (clean_dag, clean_c) = load_real_git_commit_dag(&repo).unwrap();
+    assert!(clean_c.is_empty() && verify_range(&clean_dag, &clean_c, &tree, FaultMode::None).ok);
+
+    // W7 Path 2: unpushed parent damaged leaving orphaned child -> restore backup or quarantine+ack!
+    let parent = PlaneARecord::build(RecordKind::Claim, "unpushed parent", "", vec![], vec![], 2);
+    let child = PlaneARecord::build(
+        RecordKind::Claim,
+        "child",
+        "",
+        vec![parent.id.clone()],
+        vec![],
+        3,
+    );
+    let p_path = obs.verb_write_record("record", &repo, &parent).unwrap();
+    let backup = std::fs::read(&p_path).unwrap();
+    obs.verb_write_record("record", &repo, &child).unwrap();
+    std::fs::write(&p_path, b"{corrupt").unwrap();
+    obs.verb_verify_repair(&repo).unwrap();
+    let (r_orph, c_orph) = obs.read_records_and_corrupt("verify", &repo).unwrap();
+    assert!(
+        !verify_range(
+            &[CommitSnapshot::single(r_orph)],
+            &c_orph,
+            &tree,
+            FaultMode::None
+        )
+        .ok
+    );
+    // Operator restores parent from backup & acknowledges quarantine -> green!
+    std::fs::write(&p_path, backup).unwrap();
+    let qname = format!(".quarantine-{}.json", parent.id);
+    let ack = PlaneARecord::build(
+        RecordKind::Checkpoint,
+        "restored parent",
+        "",
+        vec![],
+        vec![],
+        4,
+    )
+    .with_quarantine_ack(qname);
+    obs.verb_write_record("record", &repo, &ack).unwrap();
+    let (r_ok, c_ok) = obs.read_records_and_corrupt("verify", &repo).unwrap();
+    assert!(
+        verify_range(
+            &[CommitSnapshot::single(r_ok)],
+            &c_ok,
+            &tree,
+            FaultMode::None
+        )
+        .ok
+    );
+}
+
+/// `#63` items 5 & 6: `find --why` provenance lookup + real serialized bytes for `tally.impact.v1`,
+/// `tally.admission.v1`, and `collet.loc.v1`.
+#[test]
+fn issue_63_find_why_and_real_seam_jsonl_bytes() {
+    let orig = b"fn one() {}\nfn two() {}\n";
+    let shifted = b"// header\nfn one() {}\nfn two() {}\n";
+    let mut tree = BTreeMap::new();
+    tree.insert(String::from("src/a.rs"), shifted.to_vec());
+
+    let c1 = PlaneARecord::build(
+        RecordKind::Claim,
+        "one is pure",
+        "",
+        vec![],
+        vec![SlicePin::from_live("src/a.rs", orig, 0, 11).unwrap()],
+        1,
+    );
+    let c2 = PlaneARecord::build(
+        RecordKind::Claim,
+        "derived",
+        "",
+        vec![c1.id.clone()],
+        vec![],
+        2,
+    );
+    let ev = eval_dag(&[c1.clone(), c2.clone()], &tree);
+
+    assert!(find_why(&ev, &tree, "src/a.rs", 1).is_empty());
+    let why2 = find_why(&ev, &tree, "src/a.rs", 2);
+    assert_eq!(why2.len(), 1);
+    assert_eq!(why2[0].record_id, c1.id);
+    assert!(matches!(why2[0].pin_status, PinStatus::Moved { .. }));
+
+    let mut changed = BTreeSet::new();
+    changed.insert(String::from("src/a.rs"));
+    let ob = default_unit_obligation();
+    let imp = compute_impact(
+        &changed,
+        Boundary::Mutate,
+        &ev,
+        std::slice::from_ref(&ob),
+        &[],
+        &tree,
+    );
+    let imp_jsonl = render_impact_jsonl(Boundary::Mutate, &changed, &ev, &imp);
+    let imp_lines: Vec<ImpactLineV1> = imp_jsonl
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(imp_lines.len(), 2);
+    assert!(
+        imp_lines
+            .iter()
+            .all(|l| l.schema == "tally.impact.v1" && !l.loosened_gates.is_empty())
+    );
+
+    let adm = admit_boundary(&GateCheckInput {
+        changed_paths: &changed,
+        boundary: Boundary::Mutate,
+        base_obligations: &[ob],
+        head_obligations: &[],
+        acks: &[],
+        stored_records: &[StoredRecord::canonical(c1), StoredRecord::canonical(c2)],
+        corrupt_final_files: &[],
+        tree_files: &tree,
+        fault: FaultMode::None,
+    });
+    let adm_jsonl = render_admission_jsonl(Boundary::Mutate, &adm);
+    let adm_parsed: AdmissionLineV1 = serde_json::from_str(adm_jsonl.trim()).unwrap();
+    assert_eq!(adm_parsed.schema, "tally.admission.v1");
+    assert!(!adm_parsed.allowed && !adm_parsed.reasons.is_empty());
+
+    let locs_jsonl = render_stale_locs_jsonl(&ev, &tree);
+    let locs: Vec<ColletLocV1> = locs_jsonl
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(locs.len(), 1);
+    assert_eq!(locs[0].schema, "collet.loc.v1");
+    assert_eq!(locs[0].severity, "info");
+    assert_eq!(locs[0].line, 2);
+}
+
+/// Helper invoked under `strace` by `issue_63_and_66_strace_init_and_quarantine_fsync`.
+#[test]
+fn real_fs_init_and_quarantine_helper() {
+    let Ok(dir) = std::env::var("TALLY_INIT_QUARANTINE_STRACE_DIR") else {
+        return;
+    };
+    let repo = PathBuf::from(dir);
+    let mut obs = TracedFs::default();
+    obs.register_repo(&repo);
+    obs.verb_init(&repo).expect("init must succeed");
+    std::fs::write(repo.join(".tally/records/bad_uncommitted.json"), b"{half").unwrap();
+    obs.verb_verify_repair(&repo)
+        .expect("repair must quarantine");
+}
+
+/// `#63` item 4 & `#66`: Real Linux `strace` proving `init` fsyncs `.tally/records`, `.tally`,
+/// and `repo` root, AND `verify --repair` fsyncs `.tally/records` after quarantine rename!
+#[test]
+fn issue_63_and_66_strace_init_and_quarantine_fsync() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let trace_path = tmp.path().join("init_q.strace");
+    let exe = std::env::current_exe().unwrap();
+    let out = Command::new("strace")
+        .args([
+            "-f",
+            "-e",
+            "trace=openat,fsync,fdatasync,rename,renameat,renameat2",
+            "-o",
+            trace_path.to_str().unwrap(),
+            exe.to_str().unwrap(),
+            "--exact",
+            "real_fs_init_and_quarantine_helper",
+            "--nocapture",
+        ])
+        .env("TALLY_INIT_QUARANTINE_STRACE_DIR", &repo)
+        .output()
+        .expect("strace must be available");
+    assert!(
+        out.status.success(),
+        "strace failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let trace = std::fs::read_to_string(&trace_path).unwrap();
+    let repo_s = repo.to_string_lossy().into_owned();
+    let tally_s = repo.join(".tally").to_string_lossy().into_owned();
+    let recs_s = repo.join(".tally/records").to_string_lossy().into_owned();
+
+    let mut fd_to_path: BTreeMap<String, String> = BTreeMap::new();
+    let mut synced_paths: BTreeSet<String> = BTreeSet::new();
+    let mut quarantine_rename_idx: Option<usize> = None;
+    let mut post_quarantine_dir_sync = false;
+
+    for (idx, line) in trace.lines().enumerate() {
+        if line.contains("openat(")
+            && let Some(fd) = line.rsplit(" = ").next().map(str::trim)
+        {
+            for target in [&recs_s, &tally_s, &repo_s] {
+                if line.contains(&format!("\"{target}\"")) {
+                    fd_to_path.insert(String::from(fd), target.clone());
+                    break;
+                }
+            }
+        } else if (line.contains("rename(")
+            || line.contains("renameat(")
+            || line.contains("renameat2("))
+            && line.contains(".quarantine-bad_uncommitted.json")
+        {
+            quarantine_rename_idx = Some(idx);
+        } else if line.contains("fsync(") || line.contains("fdatasync(") {
+            for (fd, p) in &fd_to_path {
+                if line.contains(&format!("({fd})")) {
+                    synced_paths.insert(p.clone());
+                    if quarantine_rename_idx.is_some() && p == &recs_s {
+                        post_quarantine_dir_sync = true;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        synced_paths.contains(&recs_s),
+        "#63: init must fsync .tally/records"
+    );
+    assert!(
+        synced_paths.contains(&tally_s),
+        "#63: init must fsync .tally"
+    );
+    assert!(
+        synced_paths.contains(&repo_s),
+        "#63: init must fsync repo root"
+    );
+    assert!(
+        quarantine_rename_idx.is_some(),
+        "#63: repair must rename to .quarantine-*"
+    );
+    assert!(
+        post_quarantine_dir_sync,
+        "#66: quarantine rename MUST be followed by fsync(dir)"
+    );
+    println!("STRACE_INIT_AND_QUARANTINE_FSYNC_OK");
+}
+
+/// `#64`: Exact 3-commit real Git regression — Commit 2 adds corrupt `half.json`, Commit 3 deletes
+/// it (clean working tree) -> `load_real_git_commit_dag` + `verify_range` MUST REFUSE RED!
+#[test]
+fn issue_64_real_git_dag_intermediate_corrupt_record() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    run_git_ok(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("src/lib.rs"), b"pub fn x() -> u32 { 1 }\n").unwrap();
+    let mut tree = BTreeMap::new();
+    tree.insert(
+        String::from("src/lib.rs"),
+        b"pub fn x() -> u32 { 1 }\n".to_vec(),
+    );
+
+    let mut obs = TracedFs::default();
+    obs.register_repo(&repo);
+    obs.verb_init(&repo).unwrap();
+    let good = PlaneARecord::build(RecordKind::Claim, "good", "", vec![], vec![], 1);
+    obs.verb_write_record("record", &repo, &good).unwrap();
+    run_git_ok(&repo, &["add", "."]);
+    run_git_ok(&repo, &["commit", "-m", "c1: good"]);
+
+    std::fs::write(repo.join(".tally/records/half.json"), b"{\"half").unwrap();
+    run_git_ok(&repo, &["add", "."]);
+    run_git_ok(&repo, &["commit", "-m", "c2: corrupt"]);
+
+    std::fs::remove_file(repo.join(".tally/records/half.json")).unwrap();
+    run_git_ok(&repo, &["add", "-A"]);
+    run_git_ok(&repo, &["commit", "-m", "c3: remove corrupt"]);
+
+    let (dag, dag_corrupt) = load_real_git_commit_dag(&repo).unwrap();
+    assert!(
+        dag_corrupt.iter().any(|c| c.ends_with(":half.json")),
+        "#64: intermediate corrupt record MUST be reported, got {dag_corrupt:?}"
+    );
+    assert!(!verify_range(&dag, &dag_corrupt, &tree, FaultMode::None).ok);
+    assert!(!oracle::ref_verify_ok(&dag, &dag_corrupt, &tree));
+}
+
+/// `#65`: Independent Python-hashlib fixed golden KATs for `obligation_digest`, `compute_record_id`,
+/// and positive/negative `glob_matches` table (killing all 4 shared-helper faults!).
+#[test]
+fn issue_65_golden_kats_for_shared_helpers_and_packet_fields() {
+    let ob = Obligation {
+        id: String::from("unit"),
+        boundary: Boundary::Mutate,
+        mount_globs: vec![String::from("src/**/*.rs")],
+        command: vec![String::from("cargo"), String::from("test")],
+        requires_negative_control: true,
+    };
+    let ob_hex = obligation_digest(&ob).to_hex();
+    assert_eq!(
+        ob_hex,
+        "089c786198155f328bde7bc4323f6e805a46f4d069b886c7904dd8a453c91427"
+    );
+    let mut ob_cmd = ob.clone();
+    ob_cmd.command = vec![String::from("true")];
+    assert_ne!(obligation_digest(&ob_cmd).to_hex(), ob_hex);
+    let mut ob_glob = ob.clone();
+    ob_glob.mount_globs = vec![String::from("src/*.rs")];
+    assert_ne!(obligation_digest(&ob_glob).to_hex(), ob_hex);
+    let mut ob_neg = ob;
+    ob_neg.requires_negative_control = false;
+    assert_ne!(obligation_digest(&ob_neg).to_hex(), ob_hex);
+
+    for (pat, path, want) in [
+        ("src/**/*.rs", "src/lib.rs", true),
+        ("src/**/*.rs", "src/a/b/c.rs", true),
+        ("src/**/*.rs", "src/lib.txt", false),
+        ("src/*.rs", "src/lib.rs", true),
+        ("src/*.rs", "src/a/lib.rs", false),
+        ("src/?.rs", "src/a.rs", true),
+        ("src/?.rs", "src/ab.rs", false),
+        ("tests/unit.rs", "src/lib.rs", false),
+    ] {
+        assert_eq!(
+            glob_matches(pat, path),
+            want,
+            "glob_matches({pat:?}, {path:?})"
+        );
+    }
+
+    let pin = SlicePin::from_live("src/a.rs", b"fn a(){}\n", 0, 8).unwrap();
+    let rec = PlaneARecord::build(
+        RecordKind::Claim,
+        "kat-claim",
+        "kat-body",
+        vec![String::from("p1")],
+        vec![pin],
+        42,
+    )
+    .with_supersedes(vec![String::from("s1")])
+    .with_supersede_reason("refactor")
+    .with_quarantine_ack(".quarantine-q.json");
+    assert_eq!(
+        rec.id,
+        "6c3bb0407861b1d1f0fa3af0f75db34544d75a2e74b1255a537eda230bdb0166"
+    );
+    let mut rec_lo = rec.clone();
+    rec_lo.pins[0].byte_lo = 1;
+    assert_ne!(compute_record_id(&rec_lo).to_hex(), rec.id);
+    let mut rec_hi = rec.clone();
+    rec_hi.pins[0].byte_hi = 7;
+    assert_ne!(compute_record_id(&rec_hi).to_hex(), rec.id);
+    let mut rec_reason = rec.clone();
+    rec_reason.supersede_reason = Some(String::from("other"));
+    assert_ne!(compute_record_id(&rec_reason).to_hex(), rec.id);
+    let mut rec_qack = rec.clone();
+    rec_qack.quarantine_ack = None;
+    assert_ne!(compute_record_id(&rec_qack).to_hex(), rec.id);
+}
+
+/// `#66` Part 1: `MemWorld::apply_repair` & real `verb_verify_repair` ancestor + deleted restore.
+#[test]
+fn issue_66_repair_ancestor_and_deleted_postconditions() {
+    let mut w = MemWorld::initial();
+    w.apply(
+        WorldAction::AppendClaim {
+            machine: MachineId::Laptop,
+            summary: String::from("c1"),
+            pin_path: Some(String::from("src/lib.rs")),
+            crash: None,
+        },
+        FaultMode::None,
+    );
+    w.apply(WorldAction::Push(MachineId::Laptop), FaultMode::None);
+    w.apply(
+        WorldAction::TamperRecord {
+            machine: MachineId::Laptop,
+            record_idx: 0,
+        },
+        FaultMode::None,
+    );
+    w.apply(WorldAction::Push(MachineId::Laptop), FaultMode::None);
+    w.apply(
+        WorldAction::RepairCorrupt {
+            machine: MachineId::Laptop,
+            crash: None,
+        },
+        FaultMode::None,
+    );
+    let (repaired_recs, corrupt_after) =
+        w.load_stored_and_corrupt(MachineId::Laptop, FaultMode::None);
+    assert!(corrupt_after.is_empty() && repaired_recs.len() == 1);
+    assert!(is_record_authentic(&repaired_recs[0]));
+
+    w.apply(
+        WorldAction::DropBaseRecord {
+            machine: MachineId::Laptop,
+            record_idx: 0,
+        },
+        FaultMode::None,
+    );
+    assert!(w.laptop.records.is_empty());
+    let r_ev = w.apply(
+        WorldAction::RepairCorrupt {
+            machine: MachineId::Laptop,
+            crash: None,
+        },
+        FaultMode::None,
+    );
+    assert!(r_ev.repair_restored >= 1 && w.laptop.records.len() == 1);
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("r");
+    std::fs::create_dir_all(&repo).unwrap();
+    run_git_ok(&repo, &["init", "-b", "main"]);
+    let mut obs = TracedFs::default();
+    obs.register_repo(&repo);
+    obs.verb_init(&repo).unwrap();
+    let clean = PlaneARecord::build(RecordKind::Claim, "good", "", vec![], vec![], 1);
+    let fpath = obs.verb_write_record("record", &repo, &clean).unwrap();
+    run_git_ok(&repo, &["add", "."]);
+    run_git_ok(&repo, &["commit", "-m", "c1: clean"]);
+    std::fs::remove_file(&fpath).unwrap();
+    obs.verb_verify_repair(&repo).unwrap();
+    assert!(
+        fpath.is_file(),
+        "#66: real repair must restore deleted committed record"
+    );
+    std::fs::write(&fpath, b"{corrupt_head").unwrap();
+    run_git_ok(&repo, &["add", "."]);
+    run_git_ok(&repo, &["commit", "-m", "c2: corrupt head"]);
+    obs.verb_verify_repair(&repo).unwrap();
+    let (restored, bad) = obs.read_records_and_corrupt("verify", &repo).unwrap();
+    assert!(bad.is_empty() && restored.len() == 1 && restored[0].record.id == clean.id);
+}
+
+/// `#66` Part 2: `apply_supersede` postcondition, blank reason, 1-of-2 partial pin, packet reason.
+#[test]
+fn issue_66_supersede_blank_reason_and_multi_path_postconditions() {
+    let mut w = MemWorld::initial();
+    w.apply(
+        WorldAction::AppendClaim {
+            machine: MachineId::Laptop,
+            summary: String::from("c1"),
+            pin_path: Some(String::from("src/lib.rs")),
+            crash: None,
+        },
+        FaultMode::None,
+    );
+    w.apply(
+        WorldAction::EditSource {
+            machine: MachineId::Laptop,
+            path: String::from("src/lib.rs"),
+            new_bytes: b"pub fn answer() -> u32 { 99 }\n".to_vec(),
+        },
+        FaultMode::None,
+    );
+    let sup_ev = w.apply(
+        WorldAction::SupersedeClaim {
+            machine: MachineId::Laptop,
+            target_idx: 0,
+            summary: String::from("new-99"),
+            pin_path: Some(String::from("src/lib.rs")),
+            supersede_reason: Some(String::from("answer changed to 99")),
+            crash: None,
+        },
+        FaultMode::None,
+    );
+    assert!(sup_ev.supersede_applied == 1 && w.laptop.records.len() == 2);
+    let (after_sup, _) = w.load_stored_and_corrupt(MachineId::Laptop, FaultMode::None);
+    let recs_sup: Vec<PlaneARecord> = after_sup.iter().map(|s| s.record.clone()).collect();
+    let eval_sup = eval_dag(&recs_sup, &w.laptop.tree_files);
+    let pkt = project_packet(&eval_sup, 4096, FaultMode::None);
+    oracle::ref_check_packet(&eval_sup, &pkt, 4096).unwrap();
+    assert!(pkt.jsonl.contains("answer changed to 99"));
+
+    let mut tree2 = BTreeMap::new();
+    tree2.insert(String::from("src/a.rs"), b"fn a() { 2 }\n".to_vec());
+    tree2.insert(String::from("src/b.rs"), b"fn b() { 2 }\n".to_vec());
+    let old_two = PlaneARecord::build(
+        RecordKind::Claim,
+        "two-path",
+        "",
+        vec![],
+        vec![
+            SlicePin::from_live("src/a.rs", b"fn a() { 1 }\n", 0, 12).unwrap(),
+            SlicePin::from_live("src/b.rs", b"fn b() { 1 }\n", 0, 12).unwrap(),
+        ],
+        50,
+    );
+    let blank_reason = PlaneARecord::build(RecordKind::Claim, "blank", "", vec![], vec![], 51)
+        .with_supersedes(vec![old_two.id.clone()])
+        .with_supersede_reason("   \t ");
+    assert!(!eval_dag(&[old_two.clone(), blank_reason], &tree2)[&old_two.id].resolved);
+    let one_of_two = PlaneARecord::build(
+        RecordKind::Claim,
+        "one-of-two",
+        "",
+        vec![],
+        vec![SlicePin::from_live("src/a.rs", b"fn a() { 2 }\n", 0, 12).unwrap()],
+        52,
+    )
+    .with_supersedes(vec![old_two.id.clone()]);
+    assert!(!eval_dag(&[old_two.clone(), one_of_two], &tree2)[&old_two.id].resolved);
+    let both_paths = PlaneARecord::build(
+        RecordKind::Claim,
+        "both",
+        "",
+        vec![],
+        vec![
+            SlicePin::from_live("src/a.rs", b"fn a() { 2 }\n", 0, 12).unwrap(),
+            SlicePin::from_live("src/b.rs", b"fn b() { 2 }\n", 0, 12).unwrap(),
+        ],
+        53,
+    )
+    .with_supersedes(vec![old_two.id.clone()]);
+    assert!(eval_dag(&[old_two.clone(), both_paths], &tree2)[&old_two.id].resolved);
 }

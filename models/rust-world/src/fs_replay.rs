@@ -168,6 +168,45 @@ impl TracedFs {
         Ok(())
     }
 
+    /// Execute a real gate subprocess (`#63` item 3) and write a content-addressed gate receipt
+    /// capturing the actual subprocess `exit_zero = status.success()`.
+    pub fn verb_gate_run_cmd(
+        &mut self,
+        repo: &Path,
+        ob: &Obligation,
+        tree_files: &BTreeMap<String, Vec<u8>>,
+        neg_ctrl_refused: bool,
+        seq: u64,
+    ) -> Result<PlaneARecord, String> {
+        let Some((prog, args)) = ob.command.split_first() else {
+            return Err(String::from("gate command must not be empty"));
+        };
+        let status = Command::new(prog)
+            .current_dir(repo)
+            .args(args)
+            .status()
+            .map_err(|e| format!("failed to run gate process {prog}: {e}"))?;
+        let receipt = GateReceiptData {
+            gate_id: ob.id.clone(),
+            obligation_digest: obligation_digest(ob).to_hex(),
+            mounted_digest: compute_mounted_digest(tree_files, &ob.mount_globs).to_hex(),
+            exit_zero: status.success(),
+            negative_control_refused: neg_ctrl_refused,
+            unsigned_hermetic_claim: false,
+        };
+        let rec = PlaneARecord::build(
+            RecordKind::Evidence,
+            format!("gate:{}", ob.id),
+            "",
+            vec![],
+            vec![],
+            seq,
+        )
+        .with_gate_receipt(receipt);
+        self.verb_write_record("gate", repo, &rec)?;
+        Ok(rec)
+    }
+
     /// Write a content-addressed Plane-A record atomically (`create -> write -> fsync -> rename -> dir fsync`),
     /// snapshotting the entire repo before/after so even raw `fs::write` bypassing `TracedFs` is caught (`#52`).
     pub fn verb_write_record(
@@ -730,15 +769,19 @@ fn verify_fresh_space_handover(
         fault: FaultMode::None,
     });
     assert!(matches!(adm_ok, GateAdmission::Allow { .. }));
-    // `#54`: load the REAL Git merge DAG (`git rev-list --topo-order --reverse --parents HEAD`)
-    // and pass it to `verify_range`, verifying a real 2-machine merge passes green!
-    let real_dag = load_real_git_commit_dag(space2)?;
+    // `#54` & `#64`: load the REAL Git merge DAG (`git rev-list --topo-order --reverse --parents HEAD`)
+    // AND any per-commit corrupt files, passing both to `verify_range`!
+    let (real_dag, dag_corrupt) = load_real_git_commit_dag(space2)?;
     assert!(
         real_dag.iter().any(|c| c.parents.len() >= 2),
         "#54: real Git replay MUST contain an actual 2-parent merge commit"
     );
     assert!(
-        verify_range(&real_dag, &[], &live_tree_s2, FaultMode::None).ok,
+        dag_corrupt.is_empty(),
+        "clean replay must have 0 corrupt historical files, got {dag_corrupt:?}"
+    );
+    assert!(
+        verify_range(&real_dag, &dag_corrupt, &live_tree_s2, FaultMode::None).ok,
         "#54: real Git merge DAG must pass verify_range cleanly!"
     );
     checks.insert("real_git_merge_dag_verified");
@@ -1090,8 +1133,10 @@ fn snapshot_repo_tree(repo: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 /// Extract the REAL Git commit DAG (`git rev-list --topo-order --reverse --parents HEAD`) into
-/// `CommitSnapshot` nodes for honest DAG-monotone `verify_range` (`#54`).
-pub fn load_real_git_commit_dag(repo: &Path) -> Result<Vec<CommitSnapshot>, String> {
+/// `(commits, corrupt_files)` for honest DAG-monotone `verify_range` (`#54`, `#64`).
+/// Any `.tally/records/*.json` blob (excluding `.tmp-*`) in ANY commit that fails UTF-8 or JSON
+/// parsing is reported in `corrupt_files` rather than silently skipped!
+pub fn load_real_git_commit_dag(repo: &Path) -> Result<(Vec<CommitSnapshot>, Vec<String>), String> {
     let out = Command::new("git")
         .current_dir(repo)
         .args(["rev-list", "--topo-order", "--reverse", "--parents", "HEAD"])
@@ -1101,6 +1146,7 @@ pub fn load_real_git_commit_dag(repo: &Path) -> Result<Vec<CommitSnapshot>, Stri
         return Err(String::from_utf8_lossy(&out.stderr).into_owned());
     }
     let mut dag = Vec::new();
+    let mut corrupt_files = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut parts = line.split_whitespace();
         let Some(sha) = parts.next() else {
@@ -1126,19 +1172,25 @@ pub fn load_real_git_commit_dag(repo: &Path) -> Result<Vec<CommitSnapshot>, Stri
                         .args(["show", &format!("{sha}:{rel}")])
                         .output()
                         .map_err(|e| e.to_string())?;
-                    if show.status.success()
-                        && let Ok(text) = std::str::from_utf8(&show.stdout)
-                        && let Ok(record) = serde_json::from_str::<PlaneARecord>(text)
-                    {
-                        records.push(StoredRecord {
+                    if !show.status.success() {
+                        corrupt_files.push(format!("{sha}:{name}"));
+                        continue;
+                    }
+                    let Ok(text) = std::str::from_utf8(&show.stdout) else {
+                        corrupt_files.push(format!("{sha}:{name}"));
+                        continue;
+                    };
+                    match serde_json::from_str::<PlaneARecord>(text) {
+                        Ok(record) => records.push(StoredRecord {
                             filename: String::from(name),
                             record,
-                        });
+                        }),
+                        Err(_) => corrupt_files.push(format!("{sha}:{name}")),
                     }
                 }
             }
         }
         dag.push(CommitSnapshot::node(sha, parents, records));
     }
-    Ok(dag)
+    Ok((dag, corrupt_files))
 }

@@ -31,7 +31,7 @@ Git `push` and `pull` through `origin` is the sole durable transport. There is z
 ### Verbs (9 orthogonal primitives, 1 authority boundary: `git-epistemic-ledger`)
 - **Write `plane_a_records`:**
   - `init` — create `.tally/records` and `.tally/records/.gitignore` (ignoring `.tmp-*`), syncing `.tally/records`, `.tally`, and the repository root.
-  - `record` — append content-addressed claim/evidence/refutation/task/checkpoint with live-hashed `SlicePin`s and optional `--supersedes <id>` + `--supersede-reason <text>` to retire stale claims cleanly without deleting Plane-A history.
+  - `record` — append content-addressed claim/evidence/refutation/task/checkpoint with live-hashed `SlicePin`s, optional `--supersedes <id>` + `--supersede-reason <text>` to retire stale claims cleanly, and optional `--ack-quarantine <filename>` to acknowledge a quarantined uncommitted loss without erasing history.
   - `run` — `start|checkpoint|close|list` immutable run records.
   - `gate` — `run` executes a gate check process (`authority: process`) and appends a verified gate receipt bound to `(mounted_digest, obligation_digest)`; `check|status` observe (`--ack-loosened` explicitly acknowledges a specific `(gate_id, base_digest, head_digest)` diff, where removed vs boundary-moved gates have distinct `head_digest` tags).
   - `verify` — honest `verify_range` over the full Git commit DAG in `base..head` and live tree bytes; `verify --repair` restores committed damaged/deleted files from the latest clean Git ancestor commit (never copying corrupt bytes from `HEAD` and never pulling unfetched remote commits), quarantines uncommitted corrupt files or directories named `<id>.json` into `.tally/records/.quarantine-*` (keeping losses visible until explicitly acknowledged), and cleans `.tmp-*` debris with `fsync(dir)`.
@@ -55,6 +55,7 @@ Git `push` and `pull` through `origin` is the sole durable transport. There is z
 |---|---|---|---|
 | `tally.record.v1` | produces | `record`, `run`, `find`, `gate` | Streaming JSONL |
 | `tally.packet.v1` | produces | `packet` | Streaming JSONL |
+| `tally.packet.meta.v1` | produces | `packet` | Streaming JSONL omission footer |
 | `tally.impact.v1` | produces | `impact` | Streaming JSONL |
 | `tally.admission.v1` | produces | `gate` | Streaming JSONL |
 | `collet.loc.v1` | produces | `stale`, `find`, `impact` | 7-field Collet JSONL (`severity: error\|info\|warning`) |

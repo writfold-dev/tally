@@ -223,6 +223,9 @@ pub struct StepEvents {
     pub gate_allowed: u32,
     pub gate_refused: u32,
     pub packet_checked: u32,
+    pub repair_restored: u32,
+    pub repair_quarantined: u32,
+    pub supersede_applied: u32,
 }
 
 impl StepEvents {
@@ -261,6 +264,13 @@ impl StepEvents {
         self.gate_allowed = self.gate_allowed.saturating_add(other.gate_allowed);
         self.gate_refused = self.gate_refused.saturating_add(other.gate_refused);
         self.packet_checked = self.packet_checked.saturating_add(other.packet_checked);
+        self.repair_restored = self.repair_restored.saturating_add(other.repair_restored);
+        self.repair_quarantined = self
+            .repair_quarantined
+            .saturating_add(other.repair_quarantined);
+        self.supersede_applied = self
+            .supersede_applied
+            .saturating_add(other.supersede_applied);
     }
 }
 
@@ -616,6 +626,9 @@ impl MemWorld {
         if let Some(reason) = supersede_reason {
             rec = rec.with_supersede_reason(reason);
         }
+        if crash.is_none() {
+            ev.supersede_applied = 1;
+        }
         self.write_record_with_crash(machine, &rec, crash, fault, ev);
     }
 
@@ -760,18 +773,47 @@ impl MemWorld {
     /// - Quarantines uncommitted corrupt files into `.quarantine-<fname>` (preserving damaged bytes
     ///   visibly so a lost refutation NEVER disappears silently!).
     /// - Removes `.tmp-*` debris and supports crash injection at all 5 cut points (`#49`).
-    fn apply_repair(&mut self, machine: MachineId, crash: Option<CrashPoint>, ev: &mut StepEvents) {
-        if let Some(cp) = crash {
-            let seq = self.next_seq;
-            self.next_seq = self.next_seq.saturating_add(1);
-            if cp == CrashPoint::AfterRenameBeforeDirFsync {
-                ev.unsynced_power_loss = 1;
+    fn apply_repair_crash(&mut self, machine: MachineId, cp: CrashPoint, ev: &mut StepEvents) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let synced = self.clone_ref(machine).synced_origin_commit;
+        let first_bad = self
+            .clone_ref(machine)
+            .records
+            .iter()
+            .find(|(k, v)| {
+                !k.starts_with(".tmp-")
+                    && !k.starts_with(".quarantine-")
+                    && !serde_json::from_str::<PlaneARecord>(v).is_ok_and(|record| {
+                        is_record_authentic(&StoredRecord {
+                            filename: (*k).clone(),
+                            record,
+                        })
+                    })
+            })
+            .map(|(k, _)| k.clone());
+        if cp == CrashPoint::AfterRenameBeforeDirFsync {
+            ev.unsynced_power_loss = 1;
+        } else {
+            if cp == CrashPoint::AfterFsyncBeforeRename
+                && let Some(bad_name) = first_bad
+                && let Some(clean) = self.find_clean_ancestor_record(synced, &bad_name)
+            {
+                self.clone_mut(machine)
+                    .records
+                    .insert(format!(".tmp-repair-{seq}-{bad_name}"), clean);
             } else {
                 self.clone_mut(machine)
                     .records
                     .insert(format!(".tmp-repair-{seq}.json"), String::from("{"));
-                ev.sigkill_debris_created = 1;
             }
+            ev.sigkill_debris_created = 1;
+        }
+    }
+
+    fn apply_repair(&mut self, machine: MachineId, crash: Option<CrashPoint>, ev: &mut StepEvents) {
+        if let Some(cp) = crash {
+            self.apply_repair_crash(machine, cp, ev);
             return;
         }
 
@@ -850,8 +892,15 @@ impl MemWorld {
         st.acknowledged_writes
             .retain(|id| surviving.contains(&format!("{id}.json")));
 
-        // `#55`: NEVER wipe tampered/dropped blindly! Only clear records genuinely restored cleanly;
-        // add quarantined loss markers to `tampered` and `hostile_corrupt_files` so they remain visible!
+        // `#55` & `#66`: NEVER wipe tampered/dropped blindly! Only clear records genuinely restored
+        // cleanly; add quarantined loss markers to `tampered` and `hostile_corrupt_files`, and
+        // record telemetry counters so proptest coverage floors enforce repair & quarantine!
+        if !restored_ids.is_empty() {
+            ev.repair_restored = ev.repair_restored.saturating_add(1);
+        }
+        if !quarantined_names.is_empty() {
+            ev.repair_quarantined = ev.repair_quarantined.saturating_add(1);
+        }
         self.tampered_mut(machine)
             .retain(|id| !restored_ids.contains(id));
         self.dropped_mut(machine)

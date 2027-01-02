@@ -81,7 +81,7 @@ atomic_writes = ["plane_a_records"]
 reads = ["plane_a_records", "source_tree"]
 emits = ["tally.record.v1"]
 effects = ["append_content_addressed_record"]
-flags = ["--kind", "--summary", "--body", "--parent", "--pin", "--supersedes", "--supersede-reason", "--json", "--jsonl"]
+flags = ["--kind", "--summary", "--body", "--parent", "--pin", "--supersedes", "--supersede-reason", "--ack-quarantine", "--json", "--jsonl"]
 
 [[verbs]]
 name = "run"
@@ -133,7 +133,7 @@ name = "packet"
 atomic_writes = []
 reads = ["plane_a_records", "source_tree"]
 observes = ["plane_a_records"]
-emits = ["tally.packet.v1"]
+emits = ["tally.packet.v1", "tally.packet.meta.v1"]
 effects = ["project_exact_byte_handover_packet"]
 flags = ["--budget", "--json", "--jsonl"]
 
@@ -185,6 +185,12 @@ name = "--supersede-reason"
 verbs = ["record"]
 affects_branches = ["justify_superseding_without_same_path_pin"]
 affects_outputs = ["tally.record.v1.supersede_reason"]
+
+[[flags]]
+name = "--ack-quarantine"
+verbs = ["record"]
+affects_branches = ["acknowledge_quarantined_uncommitted_loss"]
+affects_outputs = ["tally.record.v1.quarantine_ack"]
 
 [[flags]]
 name = "--run-action"
@@ -259,6 +265,7 @@ fields = [
   { name = "pins", type = "any", required = true },
   { name = "supersedes", type = "any", required = false },
   { name = "supersede_reason", type = "string", required = false },
+  { name = "quarantine_ack", type = "string", required = false },
   { name = "gate_receipt", type = "any", required = false },
   { name = "run_event", type = "any", required = false },
   { name = "created_seq", type = "int", required = true },
@@ -276,6 +283,17 @@ fields = [
   { name = "kind", type = "enum:claim|evidence|refutation|task|checkpoint|run", required = true },
   { name = "standing", type = "enum:yes|unknown|no", required = true },
   { name = "summary", type = "string", required = true },
+  { name = "bytes", type = "int", required = true },
+]
+
+[[seams]]
+name = "tally.packet.meta.v1"
+direction = "produces"
+version = 1
+format = "jsonl"
+fields = [
+  { name = "schema", type = "string", required = true },
+  { name = "omitted_count", type = "int", required = true },
   { name = "bytes", type = "int", required = true },
 ]
 

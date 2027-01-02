@@ -1,45 +1,51 @@
-//! Pure design-stage model of `tally` v1:
-//! - FIPS 180-4 SHA-256 content addressing and prefix-free canonical encoding
+//! Pure design-stage model of `tally` v1 (hardened against Round-1 attack `#39`–`#51`):
+//! - FIPS 180-4 SHA-256 content addressing + prefix-free canonical encoding (covering `schema`,
+//!   `supersedes`, `gate_receipt`, `run_event`, and all fields)
 //! - 4-way `SlicePin` staleness (`Ok`, `Moved`, `Stale`, `Gone`)
-//! - Monotone Kleene 3-valued DAG fixpoint (`Standing::{No, Unknown, Yes}`)
-//! - Commutative/associative/idempotent two-machine run-lifecycle join-semilattice (`eval_run_status`)
-//! - Honest `verify_range` (zero caller-supplied `RangeFacts`, zero unsigned `"hermetic"`,
-//!   explicitly flagging truncated/corrupt final `.json` files as tampered)
-//! - Base-anchored single-closure $M$ `impact` & `gate check` (`base ∪ head` + loosened-gate detection)
-//! - Deterministic byte-bounded handover `packet` projection
-//! - Seven single-switch `FaultMode` standing negative controls
+//! - Monotone Kleene 3-valued DAG fixpoint (`Standing::{No, Unknown, Yes}`) with `--supersedes`
+//!   and `Refutation` controllability
+//! - Causal-dominator `eval_run_status` over hash-verified immutable record sets
+//! - Honest multi-commit `verify_range` checking filenames, `schema`, content hashes, intermediate
+//!   commits (`c_0 ⊆ c_1 ⊆ ... ⊆ c_n`), corrupt final files, and active pins
+//! - Base-anchored single-closure $M$ `impact` & `gate check` (real glob matching, `command`
+//!   digest binding, missing mounted file refusal, bound `--ack-loosened`, stricter/new head gates)
+//! - Exact-JSONL-byte handover `packet` projection with deterministic UTF-8 summary truncation
+//! - Eight single-switch `FaultMode` standing negative controls
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+/// Canonical schema version for Plane-A records.
+pub const RECORD_SCHEMA_V1: &str = "tally.record.v1";
 /// Domain separation prefix for canonical v1 record encoding.
 pub const RECORD_DOMAIN_TAG: &[u8] = b"tally.record.v1\0";
 /// Domain separation prefix for single-closure $M$ mounted tree hashing.
 pub const MOUNTED_DOMAIN_TAG: &[u8] = b"tally.mounted.v1\0";
+/// Domain separation prefix for gate obligation definition hashing.
+pub const OBLIGATION_DOMAIN_TAG: &[u8] = b"tally.obligation.v1\0";
 
 /// Standing negative-control fault switches (`W5`/`W6`/`W9`).
-///
-/// Every non-`None` variant plants exactly one defect that MUST be caught RED by
-/// the world's objective invariants (`O1`–`O3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FaultMode {
     /// Honest v1 design (all invariants must pass).
     None,
     /// O1 mutant: skip content-hash verification inside `verify_range`.
     SkipContentHashVerify,
-    /// O1 mutant: skip append-only `base ⊆ head` check inside `verify_range`.
+    /// O1 mutant: skip append-only `c_k ⊆ c_{k+1}` check inside `verify_range`.
     SkipBaseMonotonicity,
     /// O2 mutant: allow unsigned `"hermetic": true` bypass in `gate check`.
     TrustUnsignedHermeticBypass,
     /// O2 mutant: ignore stale/gone pins on changed paths during `gate check`.
     IgnoreStalePinInGate,
-    /// O2 mutant: evaluate only `head` `.tally/gates/*.toml`, ignoring removed/loosened `base` gates.
+    /// O2 mutant: evaluate only `head` `.tally/gates/*.toml`, ignoring loosened `base` gates.
     EvaluateOnlyHeadGates,
     /// O3 mutant: store new records only in machine-local cache (lost on space-machine vanish).
     StoreRecordOnlyInLocalCache,
     /// O3 mutant: ignore `budget_bytes` when projecting handover packets.
     IgnorePacketByteBudget,
+    /// AS2 mutant: fail to ignore `.tmp-*` crash debris in `.tally/records/`.
+    SkipTmpFilterInReader,
 }
 
 /// Pure 32-byte SHA-256 digest.
@@ -275,6 +281,17 @@ impl RecordKind {
             Self::Run => 5,
         }
     }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claim => "claim",
+            Self::Evidence => "evidence",
+            Self::Refutation => "refutation",
+            Self::Task => "task",
+            Self::Checkpoint => "checkpoint",
+            Self::Run => "run",
+        }
+    }
 }
 
 /// Lifecycle operation for an immutable `RecordKind::Run` record.
@@ -304,18 +321,22 @@ pub struct RunEventData {
     pub op: RunOp,
 }
 
-/// Deterministic merged status of a `run_id` across concurrent machines (O3 join-semilattice).
+/// Deterministic merged status of a `run_id` computed purely from the hash-verified set of
+/// immutable records `(P(Record), ∪)` (`#44`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RunStatus {
     Absent,
     Started,
     Active,
     Closed,
-    /// Concurrent `Close` and `Checkpoint` exist without causal ordering; requires a follow-up
-    /// reconciling `Close` referencing both parents.
+    /// A `Close` exists, but no single `Close` causally dominates all `Start`, `Checkpoint`, and
+    /// `Close` records for this `run_id` (covers both concurrent `Close`+`Checkpoint` and
+    /// concurrent unmerged `Close`+`Close`).
     NeedsReconcile {
-        concurrent_checkpoints: BTreeSet<String>,
+        uncovered_tips: BTreeSet<String>,
     },
+    /// One or more records for this `run_id` failed content-hash or schema verification.
+    Corrupt,
 }
 
 /// Four-way `SlicePin` referencing a byte slice in a tracked file.
@@ -419,10 +440,11 @@ pub fn evaluate_pin(pin: &SlicePin, current_bytes: Option<&[u8]>) -> PinStatus {
 #[serde(deny_unknown_fields)]
 pub struct GateReceiptData {
     pub gate_id: String,
+    pub obligation_digest: String,
     pub mounted_digest: String,
     pub exit_zero: bool,
     pub negative_control_refused: bool,
-    /// Deliberately ignored by honest `tally` v1; only honored under `FaultMode::TrustUnsignedHermeticBypass`.
+    /// Ignored by honest `tally` v1; only honored under `FaultMode::TrustUnsignedHermeticBypass`.
     #[serde(default)]
     pub unsigned_hermetic_claim: bool,
 }
@@ -438,11 +460,27 @@ pub struct PlaneARecord {
     pub body: String,
     pub parents: Vec<String>,
     pub pins: Vec<SlicePin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supersedes: Vec<String>,
     pub created_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_receipt: Option<GateReceiptData>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_event: Option<RunEventData>,
+}
+
+/// A parsed record paired with the exact filename it was read from inside `.tally/records/`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StoredRecord {
+    pub filename: String,
+    pub record: PlaneARecord,
+}
+
+impl StoredRecord {
+    pub fn canonical(record: PlaneARecord) -> Self {
+        let filename = format!("{}.json", record.id);
+        Self { filename, record }
+    }
 }
 
 impl PlaneARecord {
@@ -460,19 +498,29 @@ impl PlaneARecord {
         pins.sort();
         pins.dedup();
         let mut rec = Self {
-            schema: String::from("tally.record.v1"),
+            schema: String::from(RECORD_SCHEMA_V1),
             id: String::new(),
             kind,
             summary: summary.into(),
             body: body.into(),
             parents,
             pins,
+            supersedes: Vec::new(),
             created_seq,
             gate_receipt: None,
             run_event: None,
         };
         rec.id = compute_record_id(&rec).to_hex();
         rec
+    }
+
+    #[must_use]
+    pub fn with_supersedes(mut self, mut target_ids: Vec<String>) -> Self {
+        target_ids.sort();
+        target_ids.dedup();
+        self.supersedes = target_ids;
+        self.id = compute_record_id(&self).to_hex();
+        self
     }
 
     #[must_use]
@@ -490,10 +538,12 @@ impl PlaneARecord {
     }
 }
 
-/// Prefix-free injective canonical byte encoding of a record's content.
+/// Prefix-free injective canonical byte encoding covering EVERY field including `schema`
+/// and `supersedes` (`#41`).
 pub fn encode_canonical(rec: &PlaneARecord) -> Vec<u8> {
     let mut buf = Vec::new();
     buf.extend_from_slice(RECORD_DOMAIN_TAG);
+    push_lp(&mut buf, rec.schema.as_bytes());
     buf.push(rec.kind.tag());
     buf.extend_from_slice(&rec.created_seq.to_be_bytes());
     push_lp(&mut buf, rec.summary.as_bytes());
@@ -502,6 +552,11 @@ pub fn encode_canonical(rec: &PlaneARecord) -> Vec<u8> {
     buf.extend_from_slice(&(u32::try_from(rec.parents.len()).unwrap_or(u32::MAX)).to_be_bytes());
     for p in &rec.parents {
         push_lp(&mut buf, p.as_bytes());
+    }
+
+    buf.extend_from_slice(&(u32::try_from(rec.supersedes.len()).unwrap_or(u32::MAX)).to_be_bytes());
+    for s in &rec.supersedes {
+        push_lp(&mut buf, s.as_bytes());
     }
 
     buf.extend_from_slice(&(u32::try_from(rec.pins.len()).unwrap_or(u32::MAX)).to_be_bytes());
@@ -518,6 +573,7 @@ pub fn encode_canonical(rec: &PlaneARecord) -> Vec<u8> {
         Some(gr) => {
             buf.push(1);
             push_lp(&mut buf, gr.gate_id.as_bytes());
+            push_lp(&mut buf, gr.obligation_digest.as_bytes());
             push_lp(&mut buf, gr.mounted_digest.as_bytes());
             buf.push(u8::from(gr.exit_zero));
             buf.push(u8::from(gr.negative_control_refused));
@@ -546,17 +602,33 @@ pub fn compute_record_id(rec: &PlaneARecord) -> Digest {
     sha256(&encode_canonical(rec))
 }
 
-/// Deterministic, order-independent, commutative/associative/idempotent run-status fold.
-///
-/// If a `Close` and a `Checkpoint` exist for `run_id` and the `Checkpoint` is NOT a causal
-/// ancestor (`parents*`) of any `Close`, returns `RunStatus::NeedsReconcile`.
+/// Check if a stored record passes schema, filename, and content-hash integrity (`#41`/`#42`).
+pub fn is_record_authentic(sr: &StoredRecord) -> bool {
+    sr.record.schema == RECORD_SCHEMA_V1
+        && sr.filename == format!("{}.json", sr.record.id)
+        && compute_record_id(&sr.record).to_hex() == sr.record.id
+}
+
+/// Deterministic, order-independent, hash-verified run-status observer over the record set
+/// (`#44`: requires a SINGLE causal dominator `Close` covering all `Start`, `Checkpoint`, and
+/// `Close` records for `run_id`, and rejects duplicate/forged IDs).
 pub fn eval_run_status(records: &[PlaneARecord], run_id: &str) -> RunStatus {
     let mut by_id: BTreeMap<String, &PlaneARecord> = BTreeMap::new();
     for rec in records {
-        by_id.entry(rec.id.clone()).or_insert(rec);
+        if rec.schema != RECORD_SCHEMA_V1 || compute_record_id(rec).to_hex() != rec.id {
+            if rec.run_event.as_ref().is_some_and(|re| re.run_id == run_id) {
+                return RunStatus::Corrupt;
+            }
+            continue;
+        }
+        if let Some(prev) = by_id.insert(rec.id.clone(), rec)
+            && encode_canonical(prev) != encode_canonical(rec)
+        {
+            return RunStatus::Corrupt;
+        }
     }
 
-    let mut starts: BTreeSet<String> = BTreeSet::new();
+    let mut all_run_ids: BTreeSet<String> = BTreeSet::new();
     let mut ckpts: BTreeSet<String> = BTreeSet::new();
     let mut closes: BTreeSet<String> = BTreeSet::new();
 
@@ -564,10 +636,9 @@ pub fn eval_run_status(records: &[PlaneARecord], run_id: &str) -> RunStatus {
         if let Some(re) = &rec.run_event
             && re.run_id == run_id
         {
+            all_run_ids.insert(id.clone());
             match re.op {
-                RunOp::Start => {
-                    starts.insert(id.clone());
-                }
+                RunOp::Start => {}
                 RunOp::Checkpoint => {
                     ckpts.insert(id.clone());
                 }
@@ -578,7 +649,7 @@ pub fn eval_run_status(records: &[PlaneARecord], run_id: &str) -> RunStatus {
         }
     }
 
-    if starts.is_empty() && ckpts.is_empty() && closes.is_empty() {
+    if all_run_ids.is_empty() {
         return RunStatus::Absent;
     }
     if closes.is_empty() {
@@ -589,33 +660,48 @@ pub fn eval_run_status(records: &[PlaneARecord], run_id: &str) -> RunStatus {
         };
     }
 
-    // Compute transitive causal ancestors of all `Close` records.
-    let mut covered: BTreeSet<String> = BTreeSet::new();
-    let mut frontier: Vec<String> = closes.iter().cloned().collect();
-    while let Some(curr) = frontier.pop() {
-        if !covered.insert(curr.clone()) {
-            continue;
+    // Find whether ANY single `Close` record causally dominates ALL records for `run_id`.
+    for cl_id in &closes {
+        let dom_set = causal_ancestors(&by_id, cl_id);
+        if all_run_ids.is_subset(&dom_set) {
+            return RunStatus::Closed;
         }
-        if let Some(rec) = by_id.get(&curr) {
-            for parent in &rec.parents {
-                if !covered.contains(parent) {
-                    frontier.push(parent.clone());
+    }
+
+    // Collect maximal tips (records for `run_id` that have no child for `run_id`).
+    let mut has_child: BTreeSet<String> = BTreeSet::new();
+    for id in &all_run_ids {
+        if let Some(rec) = by_id.get(id) {
+            for p in &rec.parents {
+                if all_run_ids.contains(p) {
+                    has_child.insert(p.clone());
                 }
             }
         }
     }
-
-    let concurrent_checkpoints: BTreeSet<String> = ckpts
+    let uncovered_tips: BTreeSet<String> = all_run_ids
         .into_iter()
-        .filter(|ck| !covered.contains(ck))
+        .filter(|id| !has_child.contains(id))
         .collect();
-    if concurrent_checkpoints.is_empty() {
-        RunStatus::Closed
-    } else {
-        RunStatus::NeedsReconcile {
-            concurrent_checkpoints,
+    RunStatus::NeedsReconcile { uncovered_tips }
+}
+
+fn causal_ancestors(by_id: &BTreeMap<String, &PlaneARecord>, start: &str) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![String::from(start)];
+    while let Some(curr) = stack.pop() {
+        if !seen.insert(curr.clone()) {
+            continue;
+        }
+        if let Some(rec) = by_id.get(&curr) {
+            for p in &rec.parents {
+                if !seen.contains(p) {
+                    stack.push(p.clone());
+                }
+            }
         }
     }
+    seen
 }
 
 /// Kleene 3-valued standing.
@@ -627,6 +713,14 @@ pub enum Standing {
 }
 
 impl Standing {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::No => "no",
+            Self::Unknown => "unknown",
+            Self::Yes => "yes",
+        }
+    }
+
     #[must_use]
     pub const fn and_k(self, other: Self) -> Self {
         match (self, other) {
@@ -660,6 +754,9 @@ pub struct EvaluatedRecord {
     pub record: PlaneARecord,
     pub standing: Standing,
     pub pin_statuses: Vec<(SlicePin, PinStatus)>,
+    /// `true` iff this record has been resolved by an intact `Refutation` or a fresh
+    /// superseding record (`#39` controllability).
+    pub resolved: bool,
 }
 
 /// Monotone Kleene 3-valued fixpoint evaluation over content-addressed records.
@@ -728,6 +825,21 @@ pub fn eval_dag(
         }
     }
 
+    // Determine resolved (retired/superseded) historical records (`#39`).
+    let mut resolved_ids: BTreeSet<String> = BTreeSet::new();
+    for (id, rec) in &by_id {
+        if rec.kind == RecordKind::Refutation && curr[id] == Standing::Yes {
+            for target in &rec.parents {
+                resolved_ids.insert(target.clone());
+            }
+        }
+        if rec.kind != RecordKind::Refutation && local_standing[id] == Standing::Yes {
+            for target in &rec.supersedes {
+                resolved_ids.insert(target.clone());
+            }
+        }
+    }
+
     let mut out = BTreeMap::new();
     for id in ids {
         out.insert(
@@ -736,44 +848,32 @@ pub fn eval_dag(
                 record: by_id[&id].clone(),
                 standing: curr[&id],
                 pin_statuses: pin_map.remove(&id).unwrap_or_default(),
+                resolved: resolved_ids.contains(&id),
             },
         );
     }
     out
 }
 
+/// One commit's `.tally/records/` snapshot in a `base..head` range (`#41`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitSnapshot {
+    pub records: Vec<StoredRecord>,
+}
+
 /// Specific refusal reason from honest `verify_range`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyFailure {
-    /// A final `.tally/records/<id>.json` file was truncated or failed JSON parsing (AS2 tamper).
-    CorruptRecordFile {
-        filename: String,
-    },
-    ContentHashMismatch {
-        declared: String,
-        computed: String,
-    },
-    DuplicateRecordId {
-        id: String,
-    },
-    BaseRecordRemoved {
-        id: String,
-    },
-    MissingParent {
-        record_id: String,
-        parent: String,
-    },
-    ParentCycle {
-        record_id: String,
-    },
-    PinStale {
-        record_id: String,
-        path: String,
-    },
-    PinGone {
-        record_id: String,
-        path: String,
-    },
+    CorruptRecordFile { filename: String },
+    InvalidSchema { id: String, schema: String },
+    FilenameIdMismatch { filename: String, id: String },
+    ContentHashMismatch { declared: String, computed: String },
+    DuplicateRecordId { id: String },
+    BaseRecordRemoved { id: String },
+    MissingParent { record_id: String, parent: String },
+    ParentCycle { record_id: String },
+    PinStale { record_id: String, path: String },
+    PinGone { record_id: String, path: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -782,11 +882,9 @@ pub struct VerifyVerdict {
     pub failures: Vec<VerifyFailure>,
 }
 
-/// Honest `verify_range` computing all facts directly from raw records, corrupt final filenames,
-/// and live file bytes.
+/// Honest `verify_range` over ALL commits `c_0..=c_n` in `base..head` (`#39`, `#40`, `#41`).
 pub fn verify_range(
-    base: &[PlaneARecord],
-    head: &[PlaneARecord],
+    commits: &[CommitSnapshot],
     corrupt_final_files: &[String],
     tree_files: &BTreeMap<String, Vec<u8>>,
     fault: FaultMode,
@@ -797,36 +895,109 @@ pub fn verify_range(
             filename: fname.clone(),
         });
     }
+    let Some(head_snap) = commits.last() else {
+        return VerifyVerdict {
+            ok: failures.is_empty(),
+            failures,
+        };
+    };
 
-    let mut seen_head: BTreeSet<String> = BTreeSet::new();
-    let mut valid_head: BTreeMap<String, PlaneARecord> = BTreeMap::new();
+    let validated_commits = validate_commit_chain(commits, fault, &mut failures);
+    let valid_head = validated_commits.last().cloned().unwrap_or_default();
+    check_parents_and_cycles(&valid_head, &mut failures);
 
-    for rec in head {
-        if !seen_head.insert(rec.id.clone()) {
-            failures.push(VerifyFailure::DuplicateRecordId { id: rec.id.clone() });
+    let head_vec: Vec<PlaneARecord> = valid_head.values().cloned().collect();
+    let evaluated = eval_dag(&head_vec, tree_files);
+    for (id, ev) in &evaluated {
+        if ev.resolved {
+            continue;
         }
-        if fault != FaultMode::SkipContentHashVerify {
-            let computed = compute_record_id(rec).to_hex();
-            if computed != rec.id {
-                failures.push(VerifyFailure::ContentHashMismatch {
-                    declared: rec.id.clone(),
-                    computed,
+        for (pin, status) in &ev.pin_statuses {
+            match status {
+                PinStatus::Stale => failures.push(VerifyFailure::PinStale {
+                    record_id: id.clone(),
+                    path: pin.path.clone(),
+                }),
+                PinStatus::Gone => failures.push(VerifyFailure::PinGone {
+                    record_id: id.clone(),
+                    path: pin.path.clone(),
+                }),
+                PinStatus::Ok | PinStatus::Moved { .. } => {}
+            }
+        }
+    }
+
+    let _ = head_snap;
+    VerifyVerdict {
+        ok: failures.is_empty(),
+        failures,
+    }
+}
+
+fn validate_commit_chain(
+    commits: &[CommitSnapshot],
+    fault: FaultMode,
+    failures: &mut Vec<VerifyFailure>,
+) -> Vec<BTreeMap<String, PlaneARecord>> {
+    let mut validated_commits: Vec<BTreeMap<String, PlaneARecord>> =
+        Vec::with_capacity(commits.len());
+    for snap in commits {
+        let mut seen = BTreeSet::new();
+        let mut valid_map = BTreeMap::new();
+        for sr in &snap.records {
+            if !seen.insert(sr.record.id.clone()) {
+                failures.push(VerifyFailure::DuplicateRecordId {
+                    id: sr.record.id.clone(),
+                });
+            }
+            if sr.record.schema != RECORD_SCHEMA_V1 {
+                failures.push(VerifyFailure::InvalidSchema {
+                    id: sr.record.id.clone(),
+                    schema: sr.record.schema.clone(),
                 });
                 continue;
             }
+            if sr.filename != format!("{}.json", sr.record.id) {
+                failures.push(VerifyFailure::FilenameIdMismatch {
+                    filename: sr.filename.clone(),
+                    id: sr.record.id.clone(),
+                });
+                continue;
+            }
+            if fault != FaultMode::SkipContentHashVerify {
+                let computed = compute_record_id(&sr.record).to_hex();
+                if computed != sr.record.id {
+                    failures.push(VerifyFailure::ContentHashMismatch {
+                        declared: sr.record.id.clone(),
+                        computed,
+                    });
+                    continue;
+                }
+            }
+            valid_map.insert(sr.record.id.clone(), sr.record.clone());
         }
-        valid_head.insert(rec.id.clone(), rec.clone());
+        validated_commits.push(valid_map);
     }
 
-    if fault != FaultMode::SkipBaseMonotonicity {
-        for b in base {
-            match valid_head.get(&b.id) {
-                Some(h) if encode_canonical(b) == encode_canonical(h) => {}
-                _ => failures.push(VerifyFailure::BaseRecordRemoved { id: b.id.clone() }),
+    if fault != FaultMode::SkipBaseMonotonicity && validated_commits.len() >= 2 {
+        for pair in validated_commits.windows(2) {
+            let prev = &pair[0];
+            let next = &pair[1];
+            for (id, rec) in prev {
+                match next.get(id) {
+                    Some(n_rec) if encode_canonical(rec) == encode_canonical(n_rec) => {}
+                    _ => failures.push(VerifyFailure::BaseRecordRemoved { id: id.clone() }),
+                }
             }
         }
     }
+    validated_commits
+}
 
+fn check_parents_and_cycles(
+    valid_head: &BTreeMap<String, PlaneARecord>,
+    failures: &mut Vec<VerifyFailure>,
+) {
     for rec in valid_head.values() {
         for p in &rec.parents {
             if !valid_head.contains_key(p) {
@@ -837,13 +1008,11 @@ pub fn verify_range(
             }
         }
     }
-
-    // Iterative Kahn topological peel for parent cycles.
     let mut resolved: BTreeSet<String> = BTreeSet::new();
     let mut progress = true;
     while progress {
         progress = false;
-        for (id, rec) in &valid_head {
+        for (id, rec) in valid_head {
             if resolved.contains(id) {
                 continue;
             }
@@ -864,33 +1033,11 @@ pub fn verify_range(
             });
         }
     }
-
-    let head_vec: Vec<PlaneARecord> = valid_head.values().cloned().collect();
-    let evaluated = eval_dag(&head_vec, tree_files);
-    for (id, ev) in &evaluated {
-        for (pin, status) in &ev.pin_statuses {
-            match status {
-                PinStatus::Stale => failures.push(VerifyFailure::PinStale {
-                    record_id: id.clone(),
-                    path: pin.path.clone(),
-                }),
-                PinStatus::Gone => failures.push(VerifyFailure::PinGone {
-                    record_id: id.clone(),
-                    path: pin.path.clone(),
-                }),
-                PinStatus::Ok | PinStatus::Moved { .. } => {}
-            }
-        }
-    }
-
-    VerifyVerdict {
-        ok: failures.is_empty(),
-        failures,
-    }
 }
 
 /// Boundary for deterministic single-closure $M$ `impact` & `gate check`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Boundary {
     Mutate,
     Commit,
@@ -898,43 +1045,186 @@ pub enum Boundary {
 }
 
 /// Plain Git-reviewed single-closure $M$ obligation (`.tally/gates/*.toml`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Obligation {
     pub id: String,
     pub boundary: Boundary,
-    pub mount_paths: BTreeSet<String>,
+    pub mount_globs: Vec<String>,
+    pub command: Vec<String>,
     pub requires_negative_control: bool,
 }
 
-/// A `base` obligation removed or weakened in `head`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+/// Compute canonical SHA-256 digest of a gate's definition (`#43`).
+pub fn obligation_digest(ob: &Obligation) -> Digest {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(OBLIGATION_DOMAIN_TAG);
+    push_lp(&mut buf, ob.id.as_bytes());
+    buf.push(match ob.boundary {
+        Boundary::Mutate => 0,
+        Boundary::Commit => 1,
+        Boundary::Merge => 2,
+    });
+    let mut globs = ob.mount_globs.clone();
+    globs.sort();
+    globs.dedup();
+    buf.extend_from_slice(&(u32::try_from(globs.len()).unwrap_or(u32::MAX)).to_be_bytes());
+    for g in &globs {
+        push_lp(&mut buf, g.as_bytes());
+    }
+    buf.extend_from_slice(&(u32::try_from(ob.command.len()).unwrap_or(u32::MAX)).to_be_bytes());
+    for arg in &ob.command {
+        push_lp(&mut buf, arg.as_bytes());
+    }
+    buf.push(u8::from(ob.requires_negative_control));
+    sha256(&buf)
+}
+
+/// Pure glob matcher supporting `*`, `**`, and `?` (`#43`).
+pub fn glob_matches(pattern: &str, path: &str) -> bool {
+    let pattern_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let target_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let n = target_segs.len();
+    let mut prev = vec![false; n + 1];
+    prev[0] = true;
+    for p_seg in &pattern_segs {
+        let mut curr = vec![false; n + 1];
+        if *p_seg == "**" {
+            let mut seen = false;
+            for j in 0..=n {
+                if prev[j] {
+                    seen = true;
+                }
+                curr[j] = seen;
+            }
+        } else {
+            for j in 0..n {
+                if prev[j] && seg_matches(p_seg.as_bytes(), target_segs[j].as_bytes()) {
+                    curr[j + 1] = true;
+                }
+            }
+        }
+        prev = curr;
+    }
+    prev[n]
+}
+
+fn seg_matches(pat: &[u8], seg: &[u8]) -> bool {
+    let n = seg.len();
+    let mut prev = vec![false; n + 1];
+    prev[0] = true;
+    for &pb in pat {
+        let mut curr = vec![false; n + 1];
+        if pb == b'*' {
+            let mut seen = false;
+            for j in 0..=n {
+                if prev[j] {
+                    seen = true;
+                }
+                curr[j] = seen;
+            }
+        } else {
+            for j in 0..n {
+                if prev[j] && (pb == b'?' || pb == seg[j]) {
+                    curr[j + 1] = true;
+                }
+            }
+        }
+        prev = curr;
+    }
+    prev[n]
+}
+
+pub fn path_matches_globs(path: &str, globs: &[String]) -> bool {
+    globs.iter().any(|g| glob_matches(g, path))
+}
+
+fn is_exact_path_glob(glob: &str) -> bool {
+    !glob.contains('*') && !glob.contains('?')
+}
+
+/// A `base` obligation removed, narrowed, or modified in `head` (`#43`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LoosenedGate {
     pub gate_id: String,
+    pub base_digest: String,
+    pub head_digest: String,
     pub reason: String,
 }
 
-/// Detect any `base` obligation removed, narrowed in `mount_paths`, or stripped of negative
-/// control requirements in `head`.
-pub fn detect_loosened_gates(base: &[Obligation], head: &[Obligation]) -> Vec<LoosenedGate> {
+/// Explicit bound acknowledgement (`--ack-loosened`) for one exact `(gate_id, base_digest, head_digest)`
+/// transition (`#43`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AckLoosenedGate {
+    pub gate_id: String,
+    pub base_digest: String,
+    pub head_digest: String,
+    pub reason: String,
+}
+
+/// Detect any `base` obligation removed, narrowed in `mount_globs` (pattern OR matched files),
+/// altered in `command`, or stripped of negative control requirements in `head` (`#43`).
+pub fn detect_loosened_gates(
+    base: &[Obligation],
+    head: &[Obligation],
+    tree_files: &BTreeMap<String, Vec<u8>>,
+) -> Vec<LoosenedGate> {
     let mut out = Vec::new();
     for b in base {
+        let b_dig = obligation_digest(b).to_hex();
         let matched = head
             .iter()
             .find(|h| h.id == b.id && h.boundary == b.boundary);
         match matched {
             None => out.push(LoosenedGate {
                 gate_id: b.id.clone(),
+                base_digest: b_dig,
+                head_digest: String::from("removed"),
                 reason: String::from("removed-in-head"),
             }),
             Some(h) => {
-                if !b.mount_paths.is_subset(&h.mount_paths) {
+                let h_dig = obligation_digest(h).to_hex();
+                let base_globs: BTreeSet<&str> = b.mount_globs.iter().map(String::as_str).collect();
+                let head_globs: BTreeSet<&str> = h.mount_globs.iter().map(String::as_str).collect();
+                let base_files: BTreeSet<&str> = tree_files
+                    .keys()
+                    .filter(|p| path_matches_globs(p, &b.mount_globs))
+                    .map(String::as_str)
+                    .collect();
+                let head_files: BTreeSet<&str> = tree_files
+                    .keys()
+                    .filter(|p| path_matches_globs(p, &h.mount_globs))
+                    .map(String::as_str)
+                    .collect();
+                let exact_dropped = b
+                    .mount_globs
+                    .iter()
+                    .filter(|g| is_exact_path_glob(g))
+                    .any(|g| !path_matches_globs(g, &h.mount_globs));
+
+                if b.command != h.command {
                     out.push(LoosenedGate {
                         gate_id: b.id.clone(),
-                        reason: String::from("narrowed-mount-paths"),
+                        base_digest: b_dig,
+                        head_digest: h_dig,
+                        reason: String::from("command-changed"),
+                    });
+                } else if !base_files.is_subset(&head_files)
+                    || exact_dropped
+                    || (!base_globs.is_subset(&head_globs)
+                        && head_files == base_files
+                        && base_files.is_empty())
+                {
+                    out.push(LoosenedGate {
+                        gate_id: b.id.clone(),
+                        base_digest: b_dig,
+                        head_digest: h_dig,
+                        reason: String::from("narrowed-mount-globs"),
                     });
                 } else if b.requires_negative_control && !h.requires_negative_control {
                     out.push(LoosenedGate {
                         gate_id: b.id.clone(),
+                        base_digest: b_dig,
+                        head_digest: h_dig,
                         reason: String::from("dropped-negative-control"),
                     });
                 }
@@ -946,20 +1236,97 @@ pub fn detect_loosened_gates(base: &[Obligation], head: &[Obligation]) -> Vec<Lo
     out
 }
 
-/// Compute single-closure $M$ digest directly from live tree file bytes.
+/// Compute single-closure $M$ digest directly from live tree file bytes with explicit presence
+/// markers so missing exact mounted files NEVER collide with smaller sets (`#42`).
 pub fn compute_mounted_digest(
     tree_files: &BTreeMap<String, Vec<u8>>,
-    mount_paths: &BTreeSet<String>,
+    mount_globs: &[String],
 ) -> Digest {
+    let mut keys: BTreeSet<String> = tree_files
+        .keys()
+        .filter(|p| path_matches_globs(p, mount_globs))
+        .cloned()
+        .collect();
+    for g in mount_globs {
+        if is_exact_path_glob(g) {
+            keys.insert(g.clone());
+        }
+    }
     let mut buf = Vec::new();
     buf.extend_from_slice(MOUNTED_DOMAIN_TAG);
-    for path in mount_paths {
-        if let Some(bytes) = tree_files.get(path) {
-            push_lp(&mut buf, path.as_bytes());
-            buf.extend_from_slice(&sha256(bytes).0);
+    buf.extend_from_slice(&(u32::try_from(keys.len()).unwrap_or(u32::MAX)).to_be_bytes());
+    for path in &keys {
+        push_lp(&mut buf, path.as_bytes());
+        match tree_files.get(path) {
+            Some(bytes) => {
+                buf.push(1);
+                buf.extend_from_slice(&sha256(bytes).0);
+            }
+            None => {
+                buf.push(0);
+            }
         }
     }
     sha256(&buf)
+}
+
+/// Select the effective obligations for a boundary (`#43`):
+/// - If `head` has a stricter version of a `base` gate (not loosened), use `head`'s stricter
+///   obligation so only ONE digest is owed for that `id`.
+/// - If `head` adds a brand-new gate, include it.
+/// - If `head` loosened/removed a `base` gate (unless explicitly acknowledged), keep `base` too.
+pub fn effective_obligations(
+    base: &[Obligation],
+    head: &[Obligation],
+    tree_files: &BTreeMap<String, Vec<u8>>,
+    acks: &[AckLoosenedGate],
+    fault: FaultMode,
+) -> (Vec<Obligation>, Vec<LoosenedGate>) {
+    if fault == FaultMode::EvaluateOnlyHeadGates {
+        return (head.to_vec(), Vec::new());
+    }
+    let loosened = detect_loosened_gates(base, head, tree_files);
+    let mut unacked = Vec::new();
+    for lg in &loosened {
+        let is_acked = acks.iter().any(|a| {
+            a.gate_id == lg.gate_id
+                && a.base_digest == lg.base_digest
+                && a.head_digest == lg.head_digest
+        });
+        if !is_acked {
+            unacked.push(lg.clone());
+        }
+    }
+
+    let mut result = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    for h in head {
+        let is_loosened_unacked = unacked.iter().any(|u| u.gate_id == h.id);
+        if !is_loosened_unacked {
+            result.push(h.clone());
+            seen_ids.insert((h.id.clone(), h.boundary));
+        }
+    }
+    for b in base {
+        let key = (b.id.clone(), b.boundary);
+        if !seen_ids.contains(&key) {
+            // If explicitly acknowledged as removed/loosened, don't demand old base digest.
+            let acked = loosened.iter().any(|lg| {
+                lg.gate_id == b.id
+                    && acks.iter().any(|a| {
+                        a.gate_id == lg.gate_id
+                            && a.base_digest == lg.base_digest
+                            && a.head_digest == lg.head_digest
+                    })
+            });
+            if !acked {
+                result.push(b.clone());
+                seen_ids.insert(key);
+            }
+        }
+    }
+    result.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.boundary.cmp(&b.boundary)));
+    (result, unacked)
 }
 
 /// Impact report for changed paths at a boundary (base-anchored).
@@ -976,6 +1343,7 @@ pub fn compute_impact(
     evaluated: &BTreeMap<String, EvaluatedRecord>,
     base_obligations: &[Obligation],
     head_obligations: &[Obligation],
+    tree_files: &BTreeMap<String, Vec<u8>>,
 ) -> ImpactReport {
     let mut affected: BTreeSet<String> = BTreeSet::new();
     for (id, ev) in evaluated {
@@ -997,11 +1365,20 @@ pub fn compute_impact(
             }
         }
     }
-    let mut owed: Vec<String> = base_obligations
+    let (eff, _) = effective_obligations(
+        base_obligations,
+        head_obligations,
+        tree_files,
+        &[],
+        FaultMode::None,
+    );
+    let mut owed: Vec<String> = eff
         .iter()
-        .chain(head_obligations.iter())
         .filter(|ob| {
-            ob.boundary == boundary && ob.mount_paths.iter().any(|m| changed_paths.contains(m))
+            ob.boundary == boundary
+                && changed_paths
+                    .iter()
+                    .any(|p| path_matches_globs(p, &ob.mount_globs))
         })
         .map(|ob| ob.id.clone())
         .collect();
@@ -1010,7 +1387,7 @@ pub fn compute_impact(
     ImpactReport {
         affected_records: affected,
         owed_gates: owed,
-        loosened_gates: detect_loosened_gates(base_obligations, head_obligations),
+        loosened_gates: detect_loosened_gates(base_obligations, head_obligations, tree_files),
     }
 }
 
@@ -1025,41 +1402,66 @@ pub enum GateAdmission {
     },
 }
 
-/// Single-closure $M$ deterministic boundary admission (`tally gate check`), anchored against
-/// `base_obligations ∪ head_obligations` and refusing any unacknowledged loosened `base` gates.
-pub fn admit_boundary(
-    changed_paths: &BTreeSet<String>,
-    boundary: Boundary,
-    base_obligations: &[Obligation],
-    head_obligations: &[Obligation],
-    evaluated: &BTreeMap<String, EvaluatedRecord>,
-    tree_files: &BTreeMap<String, Vec<u8>>,
-    fault: FaultMode,
-) -> GateAdmission {
-    let mut reasons = Vec::new();
-    let loosened = if fault == FaultMode::EvaluateOnlyHeadGates {
-        Vec::new()
-    } else {
-        detect_loosened_gates(base_obligations, head_obligations)
-    };
+/// Inputs to [`admit_boundary`].
+pub struct GateCheckInput<'a> {
+    pub changed_paths: &'a BTreeSet<String>,
+    pub boundary: Boundary,
+    pub base_obligations: &'a [Obligation],
+    pub head_obligations: &'a [Obligation],
+    pub acks: &'a [AckLoosenedGate],
+    pub stored_records: &'a [StoredRecord],
+    pub corrupt_final_files: &'a [String],
+    pub tree_files: &'a BTreeMap<String, Vec<u8>>,
+    pub fault: FaultMode,
+}
 
-    for lg in &loosened {
+/// Single-closure $M$ deterministic boundary admission (`tally gate check`), hardening `#39`,
+/// `#42`, `#43`, `#46`.
+pub fn admit_boundary(input: &GateCheckInput<'_>) -> GateAdmission {
+    let mut reasons = Vec::new();
+
+    // 1. Refuse any tampered/corrupt store BEFORE evaluating standing (`#42` Schedule 1).
+    for fname in input.corrupt_final_files {
+        reasons.push(format!("corrupt-record:{fname}"));
+    }
+    for sr in input.stored_records {
+        if !is_record_authentic(sr) {
+            reasons.push(format!("tampered-ledger:{}", sr.record.id));
+        }
+    }
+
+    let raw_records: Vec<PlaneARecord> = input
+        .stored_records
+        .iter()
+        .map(|sr| sr.record.clone())
+        .collect();
+    let evaluated = eval_dag(&raw_records, input.tree_files);
+
+    // 2. Check base vs head gates (`#43`).
+    let (eff_obs, unacked_loosened) = effective_obligations(
+        input.base_obligations,
+        input.head_obligations,
+        input.tree_files,
+        input.acks,
+        input.fault,
+    );
+    for lg in &unacked_loosened {
         reasons.push(format!("loosened-base-gate:{}:{}", lg.gate_id, lg.reason));
     }
 
-    if fault != FaultMode::IgnoreStalePinInGate {
-        for (id, ev) in evaluated {
+    // 3. Check active (unresolved) records pinning changed paths (`#39` + `#46`).
+    if input.fault != FaultMode::IgnoreStalePinInGate {
+        for (id, ev) in &evaluated {
+            if ev.resolved {
+                continue;
+            }
             let mut touches = false;
             for (pin, st) in &ev.pin_statuses {
-                if changed_paths.contains(&pin.path) {
+                if input.changed_paths.contains(&pin.path) {
                     touches = true;
                     match st {
-                        PinStatus::Stale => {
-                            reasons.push(format!("stale-pin:{id}:{}", pin.path));
-                        }
-                        PinStatus::Gone => {
-                            reasons.push(format!("gone-pin:{id}:{}", pin.path));
-                        }
+                        PinStatus::Stale => reasons.push(format!("stale-pin:{id}:{}", pin.path)),
+                        PinStatus::Gone => reasons.push(format!("gone-pin:{id}:{}", pin.path)),
                         PinStatus::Ok | PinStatus::Moved { .. } => {}
                     }
                 }
@@ -1070,53 +1472,8 @@ pub fn admit_boundary(
         }
     }
 
-    let effective_obligations: Vec<&Obligation> = if fault == FaultMode::EvaluateOnlyHeadGates {
-        head_obligations.iter().collect()
-    } else {
-        base_obligations
-            .iter()
-            .chain(head_obligations.iter())
-            .collect()
-    };
-
-    let mut checked = Vec::new();
-    for ob in effective_obligations {
-        if ob.boundary != boundary || !ob.mount_paths.iter().any(|m| changed_paths.contains(m)) {
-            continue;
-        }
-        if !checked.contains(&ob.id) {
-            checked.push(ob.id.clone());
-        }
-        let expected_digest = compute_mounted_digest(tree_files, &ob.mount_paths).to_hex();
-
-        let satisfied = evaluated.values().any(|ev| {
-            if ev.record.kind != RecordKind::Evidence || ev.standing != Standing::Yes {
-                return false;
-            }
-            if compute_record_id(&ev.record).to_hex() != ev.record.id {
-                return false;
-            }
-            let Some(gr) = &ev.record.gate_receipt else {
-                return false;
-            };
-            if gr.gate_id != ob.id {
-                return false;
-            }
-            if fault == FaultMode::TrustUnsignedHermeticBypass && gr.unsigned_hermetic_claim {
-                return true;
-            }
-            let digest_ok = gr.mounted_digest == expected_digest;
-            let ctrl_ok = !ob.requires_negative_control || gr.negative_control_refused;
-            gr.exit_zero && digest_ok && ctrl_ok
-        });
-
-        if !satisfied {
-            let tag = format!("unmet-obligation:{}", ob.id);
-            if !reasons.contains(&tag) {
-                reasons.push(tag);
-            }
-        }
-    }
+    // 4. Evaluate owed effective obligations against live bytes + missing mounted files (`#42`/`#43`).
+    let checked = check_owed_obligations(input, &eff_obs, &evaluated, &mut reasons);
 
     if reasons.is_empty() {
         GateAdmission::Allow {
@@ -1125,22 +1482,176 @@ pub fn admit_boundary(
     } else {
         GateAdmission::Refuse {
             reasons,
-            loosened_gates: loosened,
+            loosened_gates: unacked_loosened,
         }
     }
 }
 
-/// Deterministic byte-bounded handover packet.
+fn check_owed_obligations(
+    input: &GateCheckInput<'_>,
+    eff_obs: &[Obligation],
+    evaluated: &BTreeMap<String, EvaluatedRecord>,
+    reasons: &mut Vec<String>,
+) -> Vec<String> {
+    let mut checked = Vec::new();
+    for ob in eff_obs {
+        if ob.boundary != input.boundary
+            || !input
+                .changed_paths
+                .iter()
+                .any(|p| path_matches_globs(p, &ob.mount_globs))
+        {
+            continue;
+        }
+        checked.push(ob.id.clone());
+
+        let mut missing_mount = false;
+        for g in &ob.mount_globs {
+            if is_exact_path_glob(g) && !input.tree_files.contains_key(g) {
+                reasons.push(format!("missing-mounted-file:{}:{g}", ob.id));
+                missing_mount = true;
+            }
+        }
+        let matched_any = input
+            .tree_files
+            .keys()
+            .any(|p| path_matches_globs(p, &ob.mount_globs));
+        if !matched_any {
+            reasons.push(format!("missing-mounted-file:{}", ob.id));
+            missing_mount = true;
+        }
+        if missing_mount {
+            continue;
+        }
+
+        let expected_mounted = compute_mounted_digest(input.tree_files, &ob.mount_globs).to_hex();
+        let expected_ob_dig = obligation_digest(ob).to_hex();
+
+        let satisfied = evaluated.values().any(|ev| {
+            if ev.record.kind != RecordKind::Evidence || ev.standing != Standing::Yes {
+                return false;
+            }
+            let Some(gr) = &ev.record.gate_receipt else {
+                return false;
+            };
+            if gr.gate_id != ob.id {
+                return false;
+            }
+            if input.fault == FaultMode::TrustUnsignedHermeticBypass && gr.unsigned_hermetic_claim {
+                return true;
+            }
+            let digest_ok =
+                gr.mounted_digest == expected_mounted && gr.obligation_digest == expected_ob_dig;
+            let ctrl_ok = !ob.requires_negative_control || gr.negative_control_refused;
+            gr.exit_zero && digest_ok && ctrl_ok
+        });
+
+        if !satisfied {
+            reasons.push(format!("unmet-obligation:{}", ob.id));
+        }
+    }
+    checked
+}
+
+/// Wire line matching `froe.toml`'s `tally.packet.v1` seam 1-to-1 (`#45`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PacketLineV1 {
+    pub schema: String,
+    pub tier: u8,
+    pub record_id: String,
+    pub kind: String,
+    pub standing: String,
+    pub summary: String,
+    pub bytes: usize,
+}
+
+/// Exact-byte deterministic handover packet (`#45`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoverPacket {
     pub budget_bytes: usize,
     pub total_bytes: usize,
     pub omitted_count: usize,
     pub record_ids: Vec<String>,
+    pub jsonl: String,
 }
 
-const PACKET_ENTRY_OVERHEAD: usize = 96;
+/// Serialize a `PacketLineV1` with exact self-consistent byte length (including trailing `\n`).
+fn encode_exact_packet_line(
+    tier: u8,
+    record_id: &str,
+    kind: RecordKind,
+    standing: Standing,
+    summary: &str,
+) -> (String, usize) {
+    let mut line = PacketLineV1 {
+        schema: String::from("tally.packet.v1"),
+        tier,
+        record_id: String::from(record_id),
+        kind: String::from(kind.as_str()),
+        standing: String::from(standing.as_str()),
+        summary: String::from(summary),
+        bytes: 0,
+    };
+    // Converge in at most 2 iterations so `bytes` equals exact `json.len() + 1` (newline).
+    for _ in 0..3 {
+        let len = serde_json::to_string(&line).map_or(0, |s| s.len() + 1);
+        if line.bytes == len {
+            break;
+        }
+        line.bytes = len;
+    }
+    let json = serde_json::to_string(&line).unwrap_or_default();
+    let total = json.len() + 1;
+    (json, total)
+}
 
+/// Deterministically truncate `summary` on a valid UTF-8 boundary with `"..."` so its exact
+/// serialized `tally.packet.v1` JSONL line fits within `max_bytes` (`#45`).
+fn fit_packet_line_in_budget(
+    tier: u8,
+    record_id: &str,
+    kind: RecordKind,
+    standing: Standing,
+    summary: &str,
+    max_bytes: usize,
+) -> Option<(String, usize)> {
+    let (full_json, full_len) = encode_exact_packet_line(tier, record_id, kind, standing, summary);
+    if full_len <= max_bytes {
+        return Some((full_json, full_len));
+    }
+    // Check if even an empty truncated summary ("...") fits.
+    let (min_json, min_len) = encode_exact_packet_line(tier, record_id, kind, standing, "...");
+    if min_len > max_bytes {
+        return None;
+    }
+    // Binary search largest UTF-8 prefix length such that `prefix + "..."` fits in `max_bytes`.
+    let char_bounds: Vec<usize> = summary
+        .char_indices()
+        .map(|(idx, _)| idx)
+        .chain(core::iter::once(summary.len()))
+        .collect();
+    let mut lo = 0usize;
+    let mut hi = char_bounds.len().saturating_sub(1);
+    let mut best = (min_json, min_len);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cut = char_bounds[mid];
+        let mut candidate = String::from(&summary[..cut]);
+        candidate.push_str("...");
+        let (j, len) = encode_exact_packet_line(tier, record_id, kind, standing, &candidate);
+        if len <= max_bytes {
+            best = (j, len);
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Some(best)
+}
+
+/// Project evaluated records into an exact-byte-bounded handover packet (`#45`).
 pub fn project_packet(
     evaluated: &BTreeMap<String, EvaluatedRecord>,
     budget_bytes: usize,
@@ -1159,13 +1670,14 @@ pub fn project_packet(
         }
     }
 
-    let mut items: Vec<(u8, u8, u64, String, usize)> = evaluated
+    let mut items: Vec<(u8, u8, u64, String, RecordKind, Standing, String)> = evaluated
         .values()
         .map(|ev| {
-            let has_bad_pin = ev
-                .pin_statuses
-                .iter()
-                .any(|(_, st)| matches!(st, PinStatus::Stale | PinStatus::Gone));
+            let has_bad_pin = !ev.resolved
+                && ev
+                    .pin_statuses
+                    .iter()
+                    .any(|(_, st)| matches!(st, PinStatus::Stale | PinStatus::Gone));
             let is_reconcile_run = ev
                 .record
                 .run_event
@@ -1187,13 +1699,14 @@ pub fn project_packet(
                 Standing::Unknown => 1,
                 Standing::Yes => 2,
             };
-            let bytes = PACKET_ENTRY_OVERHEAD + ev.record.summary.len();
             (
                 tier,
                 sev,
                 ev.record.created_seq,
                 ev.record.id.clone(),
-                bytes,
+                ev.record.kind,
+                ev.standing,
+                ev.record.summary.clone(),
             )
         })
         .collect();
@@ -1205,25 +1718,36 @@ pub fn project_packet(
             .then_with(|| a.3.cmp(&b.3))
     });
 
-    let mut total_bytes = 0usize;
-    let mut omitted = 0usize;
+    let mut jsonl = String::new();
     let mut selected = Vec::new();
-    for (idx, (_, _, _, id, bytes)) in items.iter().enumerate() {
-        if fault == FaultMode::IgnorePacketByteBudget
-            || total_bytes.saturating_add(*bytes) <= budget_bytes
+    let mut omitted = 0usize;
+
+    for (tier, _, _, id, kind, standing, summary) in &items {
+        if fault == FaultMode::IgnorePacketByteBudget {
+            let (line, _) = encode_exact_packet_line(*tier, id, *kind, *standing, summary);
+            jsonl.push_str(&line);
+            jsonl.push('\n');
+            selected.push(id.clone());
+            continue;
+        }
+        let remaining = budget_bytes.saturating_sub(jsonl.len());
+        if let Some((line, _)) =
+            fit_packet_line_in_budget(*tier, id, *kind, *standing, summary, remaining)
         {
-            total_bytes = total_bytes.saturating_add(*bytes);
+            jsonl.push_str(&line);
+            jsonl.push('\n');
             selected.push(id.clone());
         } else {
-            omitted = items.len().saturating_sub(idx);
-            break;
+            omitted += 1;
         }
     }
 
+    let total_bytes = jsonl.len();
     HandoverPacket {
         budget_bytes,
         total_bytes,
         omitted_count: omitted,
         record_ids: selected,
+        jsonl,
     }
 }
